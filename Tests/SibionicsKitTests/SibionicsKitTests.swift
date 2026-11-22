@@ -448,5 +448,11 @@ final class SibionicsKitTests: XCTestCase {
         XCTAssertEqual(CBUUID(string: "FF32"), CBUUID(string: SibionicsBleUUIDs.charWriteFF32))
         XCTAssertEqual(CBUUID(string: "FF30"), CBUUID(string: SibionicsBleUUIDs.serviceFF30))
         #endif
+
+        // Real V120 DATA_REQ ACKs: 04 08 01 00 F3 (accepted) vs 04 08 00 05 EF (rejected, index not available yet)
+        let okAck = Data([0x23, 0xFF, 0x6E, 0xD9, 0xFB])
+        let errAck = Data([0x23, 0xFF, 0x6F, 0xDC, 0xE7])
+        XCTAssertEqual(SibionicsProtocol.parseV120(okAck), .handshake(.streamingReady, status: 0x01, errorCode: 0x00))
+        XCTAssertEqual(SibionicsProtocol.parseV120(errAck), .handshake(.streamingReady, status: 0x00, errorCode: 0x05))
     }
 }

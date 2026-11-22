@@ -67,7 +67,7 @@ public enum SibionicsProtocol {
     }
 
     public enum ParseResult: Equatable, Sendable {
-        case handshake(ResponseType)
+        case handshake(ResponseType, status: UInt8, errorCode: UInt8)
         case v120Data([V120Entry])
         case chineseData([ChineseEntry])
         case chineseEcho
@@ -261,7 +261,7 @@ public enum SibionicsProtocol {
         let length = Int(plain[0])
         if plain.count == 5 && length == 4 {
             if let resp = ResponseType(rawValue: Int(plain[1])) {
-                return .handshake(resp)
+                return .handshake(resp, status: plain[2], errorCode: plain[3])
             }
             return .unknown(plain)
         }

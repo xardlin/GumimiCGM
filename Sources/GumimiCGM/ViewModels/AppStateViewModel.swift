@@ -503,7 +503,13 @@ public final class AppStateViewModel: ObservableObject {
         }
 
         let sorted = samples.sorted { $0.index < $1.index }
-        if let firstTimed = sorted.first(where: { $0.index >= 0 && $0.eventTimeMs >= 946_684_800_000 }) {
+        let freshSamples = sensor.lastIndex > 0
+            ? sorted.filter { $0.index > sensor.lastIndex }
+            : sorted
+        guard !freshSamples.isEmpty else {
+            return
+        }
+        if let firstTimed = freshSamples.first(where: { $0.index >= 0 && $0.eventTimeMs >= 946_684_800_000 }) {
             let impliedStart = SibionicsSessionPolicy.impliedStartMs(index: firstTimed.index, eventMs: firstTimed.eventTimeMs)
             if impliedStart >= 946_684_800_000 && impliedStart <= nowMs + 300_000 && impliedStart < sensor.epochStartedMs - 60_000 {
                 sensor.epochStartedMs = impliedStart
@@ -516,10 +522,10 @@ public final class AppStateViewModel: ObservableObject {
         let calAnchors = activeCalibrationAnchors
         var processed: [GlucoseReading] = []
         var prevReading = latestReading
-        let hadOutOfOrderBackfill = sorted.first.map { $0.index <= sensor.lastIndex } ?? false
-        let hasLiveSample = sorted.contains(where: \.isLive)
+        let hadOutOfOrderBackfill = freshSamples.first.map { $0.index <= sensor.lastIndex } ?? false
+        let hasLiveSample = freshSamples.contains(where: \.isLive)
 
-        for sample in sorted {
+        for sample in freshSamples {
             let sampleTs = sample.eventTimeMs > 0 ? sample.eventTimeMs : nowMs
             let mode: SibionicsAlgorithmFeedMode = sample.isLive ? .live : .replay
             let stockMmol = algorithmBridge.processMinuteSample(

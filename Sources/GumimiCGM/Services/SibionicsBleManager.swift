@@ -111,6 +111,11 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
     private var batteryReadAttempts = 0
     private var batterySamples: [Int] = []
     private var lastActivityDate = Date()
+    private var lastDataSampleDate: Date?
+    private var streamingEnteredDate: Date?
+    private var lastDataRequestIndexSent: Int = 0
+    private var dataRequestFallbackAttempts: Int = 0
+    private var watchdogPollAttemptedForStall = false
     #if canImport(UIKit)
     private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
     private var bgTaskReleaseTimer: Timer?
@@ -274,28 +279,34 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
                 connect(to: s, cursorIndex: cursorIndex)
             }
         case .streaming:
-            if elapsed > 180 {
-                if let p = activePeripheral, p.state == .connected, let wc = writeChar {
-                    log("Watchdog: no packets for 3m -> polling idx=\(cursorIndex)")
-                    lastActivityDate = Date()
-                    if s.variant.prefersChineseProtocol {
-                        writePacket(
-                            SibionicsProtocol.buildChineseDataRequest(lastIndex: cursorIndex, macAddress: resolvedMacBytes(for: s)),
-                            to: p,
-                            char: wc,
-                            label: "WATCHDOG_CN(\(cursorIndex))"
-                        )
-                    } else {
-                        writePacket(
-                            SibionicsProtocol.buildDataRequestPacket(lastIndex: cursorIndex),
-                            to: p,
-                            char: wc,
-                            label: "WATCHDOG_REQ(\(cursorIndex))"
-                        )
-                    }
+            let lastDataOrStart = max(lastDataSampleDate ?? .distantPast, streamingEnteredDate ?? lastActivityDate)
+            let dataSilentSec = Date().timeIntervalSince(lastDataOrStart)
+            if activePeripheral == nil || activePeripheral?.state != .connected || writeChar == nil {
+                log("Watchdog: streaming peripheral disconnected -> reconnecting")
+                connect(to: s, cursorIndex: cursorIndex)
+            } else if dataSilentSec > 115 {
+                log("Watchdog: no new data for \(Int(dataSilentSec))s -> full reconnect")
+                disconnectInternal(keepTarget: true)
+                connect(to: s, cursorIndex: cursorIndex)
+            } else if dataSilentSec > 75 && !watchdogPollAttemptedForStall, let p = activePeripheral, let wc = writeChar {
+                watchdogPollAttemptedForStall = true
+                dataRequestFallbackAttempts = 0
+                lastDataRequestIndexSent = cursorIndex
+                log("Watchdog: no new data for \(Int(dataSilentSec))s -> polling idx=\(cursorIndex)")
+                if s.variant.prefersChineseProtocol {
+                    writePacket(
+                        SibionicsProtocol.buildChineseDataRequest(lastIndex: cursorIndex, macAddress: resolvedMacBytes(for: s)),
+                        to: p,
+                        char: wc,
+                        label: "WATCHDOG_CN(\(cursorIndex))"
+                    )
                 } else {
-                    log("Watchdog: streaming peripheral disconnected -> reconnecting")
-                    connect(to: s, cursorIndex: cursorIndex)
+                    writePacket(
+                        SibionicsProtocol.buildDataRequestPacket(lastIndex: cursorIndex),
+                        to: p,
+                        char: wc,
+                        label: "WATCHDOG_REQ(\(cursorIndex))"
+                    )
                 }
             }
         default:
@@ -328,6 +339,9 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
         authAttemptedThisConnection = false
         batteryReadAttempts = 0
         batterySamples.removeAll()
+        streamingEnteredDate = nil
+        dataRequestFallbackAttempts = 0
+        watchdogPollAttemptedForStall = false
         if !keepTarget { targetSensor = nil }
     }
 
@@ -411,6 +425,10 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
             switch SibionicsProtocol.parseChinese(data) {
             case .chineseData(let entries):
                 connectionState = .streaming
+                if entries.contains(where: { $0.index >= cursorIndex }) {
+                    lastDataSampleDate = Date()
+                    watchdogPollAttemptedForStall = false
+                }
                 let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
                 let mapped = entries.map { e in
                     BlePacketSample(
@@ -438,7 +456,7 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
         }
 
         switch SibionicsProtocol.parseV120(data) {
-        case .handshake(let resp):
+        case .handshake(let resp, let status, let errorCode):
             switch resp {
             case .authAccepted:
                 log("Auth accepted -> sending activation")
@@ -447,14 +465,50 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
                 log("Activation ACK -> sending time sync")
                 writePacket(SibionicsProtocol.buildTimeSyncPacket(), to: p, char: wc, label: "TIME_SYNC")
             case .dataRequested:
+                dataRequestFallbackAttempts = 0
+                lastDataRequestIndexSent = cursorIndex
                 log("Time sync ACK -> requesting data idx=\(cursorIndex)")
                 writePacket(SibionicsProtocol.buildDataRequestPacket(lastIndex: cursorIndex), to: p, char: wc, label: "DATA_REQ(\(cursorIndex))")
             case .streamingReady:
-                connectionState = .streaming
-                log("V120 streaming ready")
+                if status == 0x01 {
+                    connectionState = .streaming
+                    streamingEnteredDate = Date()
+                    watchdogPollAttemptedForStall = false
+                    log("V120 streaming ready (idx=\(lastDataRequestIndexSent))")
+                } else {
+                    log("V120 DATA_REQ(\(lastDataRequestIndexSent)) rejected (status=\(status) err=\(errorCode))")
+                    if dataRequestFallbackAttempts == 0 && lastDataRequestIndexSent > 0 {
+                        dataRequestFallbackAttempts = 1
+                        let fallbackIdx = lastDataRequestIndexSent - 1
+                        lastDataRequestIndexSent = fallbackIdx
+                        writePacket(
+                            SibionicsProtocol.buildDataRequestPacket(lastIndex: fallbackIdx),
+                            to: p,
+                            char: wc,
+                            label: "DATA_REQ_FALLBACK(\(fallbackIdx))"
+                        )
+                    } else if dataRequestFallbackAttempts == 1 && lastDataRequestIndexSent > 0 {
+                        dataRequestFallbackAttempts = 2
+                        lastDataRequestIndexSent = 0
+                        writePacket(
+                            SibionicsProtocol.buildDataRequestPacket(lastIndex: 0),
+                            to: p,
+                            char: wc,
+                            label: "DATA_REQ_ZERO(0)"
+                        )
+                    } else {
+                        connectionState = .streaming
+                        streamingEnteredDate = Date()
+                        log("V120 waiting for next reading (err=\(errorCode))")
+                    }
+                }
             }
         case .v120Data(let entries):
             connectionState = .streaming
+            if entries.contains(where: { $0.index >= cursorIndex }) {
+                lastDataSampleDate = Date()
+                watchdogPollAttemptedForStall = false
+            }
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             let mapped = entries.map { e in
                 BlePacketSample(
@@ -671,6 +725,9 @@ extension SibionicsBleManager: CBCentralManagerDelegate {
             self.authAttemptedThisConnection = false
             self.batteryReadAttempts = 0
             self.batterySamples.removeAll()
+            self.streamingEnteredDate = nil
+            self.dataRequestFallbackAttempts = 0
+            self.watchdogPollAttemptedForStall = false
             self.chinesePollTimer?.invalidate()
             if let s = self.targetSensor {
                 self.connectionState = .connecting(s.displayName)

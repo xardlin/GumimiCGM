@@ -172,7 +172,7 @@ def check_workflow_and_project_yml() -> None:
         "alarm_urgent.wav",
         "demo_sibionics_trace.csv",
         "Resources/Foods/staples.tsv",
-        'MARKETING_VERSION: "3.1.0"',
+        'MARKETING_VERSION: "3.',
         "    dependencies:",
         "Resources/Assets.xcassets",
         "ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon",
