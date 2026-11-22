@@ -1,0 +1,23 @@
+# Build & IDE artifacts
+.DS_Store
+.build/
+.swiftpm/
+build/
+DerivedData/
+*.xcodeproj/xcuserdata/
+*.xcuserstate
+GumimiCGM.xcodeproj/
+Payload/
+*.ipa
+*.zip
+
+# Personal user backups & exports
+*_Backup.json
+GumimiCGM_Backup.json
+GumimiCGM_Readings*.csv
+GumimiCGM_Report*.pdf
+
+# Local Windows verifier binaries & upstream raw clone
+tools/ParityVerifier/*.exe
+tools/ParityVerifier/*.pdb
+vendor/

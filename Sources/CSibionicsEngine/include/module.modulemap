@@ -1,0 +1,4 @@
+module CSibionicsEngine {
+    header "CSibionicsEngine.h"
+    export *
+}

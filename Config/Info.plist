@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>ru</string>
+    <key>CFBundleDisplayName</key>
+    <string>GumimiCGM</string>
+    <key>CFBundleExecutable</key>
+    <string>$(EXECUTABLE_NAME)</string>
+    <key>CFBundleIdentifier</key>
+    <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>$(PRODUCT_NAME)</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>3.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>4</string>
+    <key>LSRequiresIPhoneOS</key>
+    <true/>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Приложению нужен постоянный доступ к Bluetooth для приёма уровня глюкозы с датчика Sibionics в фоне и отправки срочных уведомлений.</string>
+    <key>NSBluetoothPeripheralUsageDescription</key>
+    <string>Приложению нужен доступ к Bluetooth для подключения к датчику и трансмиттеру Sibionics.</string>
+    <key>NSCalendarsUsageDescription</key>
+    <string>Доступ к календарю используется для отображения живого уровня глюкозы на циферблате Apple Watch, экране блокировки iPhone и в CarPlay через локальный календарь.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Полный доступ к календарю позволяет обновлять текущее значение глюкозы и прогноз на циферблате Apple Watch и экране блокировки iPhone.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Камера используется для сканирования DataMatrix и QR-кодов на коробках датчика и трансмиттера Sibionics.</string>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>Доступ к фото нужен для считывания QR или DataMatrix кода датчика Sibionics из галереи.</string>
+    <key>NSSupportsLiveActivities</key>
+    <true/>
+    <key>NSSupportsLiveActivitiesFrequentUpdates</key>
+    <true/>
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>bluetooth-central</string>
+        <string>audio</string>
+    </array>
+    <key>UILaunchScreen</key>
+    <dict/>
+    <key>UIRequiresFullScreen</key>
+    <false/>
+    <key>UISupportedInterfaceOrientations</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+    </array>
+</dict>
+</plist>

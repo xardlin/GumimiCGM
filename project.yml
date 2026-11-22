@@ -1,0 +1,69 @@
+name: GumimiCGM
+options:
+  bundleIdPrefix: com.gumimi
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+packages:
+  GumimiCore:
+    path: .
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    MARKETING_VERSION: "3.1.0"
+    CURRENT_PROJECT_VERSION: "4"
+targets:
+  GumimiCGM:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Sources/GumimiCGM
+      - path: Resources/Assets.xcassets
+      - path: Resources/Sounds/alarm_urgent.wav
+        buildPhase: resources
+      - path: Resources/Sounds/alarm_high.wav
+        buildPhase: resources
+      - path: Resources/Sounds/alarm_signal.wav
+        buildPhase: resources
+      - path: Resources/Demo/demo_sibionics_trace.csv
+        buildPhase: resources
+      - path: Resources/Foods/staples.tsv
+        buildPhase: resources
+    dependencies:
+      - package: GumimiCore
+        product: SibionicsKit
+      - sdk: libsqlite3.tbd
+      - target: GumimiCGMWidget
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.gumimi.cgm
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_FILE: Config/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Config/GumimiCGM.entitlements
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_MACCATALYST: NO
+  GumimiCGMWidget:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Sources/GumimiCGMWidget
+    dependencies:
+      - package: GumimiCore
+        product: SibionicsKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.gumimi.cgm.widget
+        INFOPLIST_FILE: Config/WidgetInfo.plist
+        CODE_SIGN_ENTITLEMENTS: Config/GumimiCGMWidget.entitlements
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_MACCATALYST: NO
+        SKIP_INSTALL: YES
+schemes:
+  GumimiCGM:
+    build:
+      targets:
+        GumimiCGM: all

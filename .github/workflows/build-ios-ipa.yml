@@ -1,0 +1,82 @@
+name: Build GumimiCGM iOS IPA
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run SibionicsKit C99 + Swift parity tests
+        run: swift test
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Package Xcode project for Mac users
+        run: zip -qry GumimiCGM-XcodeProject.zip GumimiCGM.xcodeproj Sources Resources Config Package.swift project.yml LICENSE
+
+      - name: Build unsigned iOS Release .app (with GumimiCGMWidget + Live Activity)
+        run: |
+          xcodebuild \
+            -project GumimiCGM.xcodeproj \
+            -scheme GumimiCGM \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Verify embedded GumimiCGMWidget.appex
+        run: |
+          test -d "build/Build/Products/Release-iphoneos/GumimiCGM.app/PlugIns/GumimiCGMWidget.appex"
+          ls -la "build/Build/Products/Release-iphoneos/GumimiCGM.app/PlugIns/"
+
+      - name: Create unsigned .ipa (for Sideloadly / SideStore)
+        run: |
+          rm -rf Payload GumimiCGM-unsigned.ipa
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/GumimiCGM.app Payload/
+          zip -qry GumimiCGM-unsigned.ipa Payload
+          ls -lh GumimiCGM-unsigned.ipa
+
+      - name: Upload GumimiCGM-unsigned.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: GumimiCGM-unsigned.ipa
+          path: GumimiCGM-unsigned.ipa
+
+      - name: Upload GumimiCGM-XcodeProject.zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: GumimiCGM-XcodeProject.zip
+          path: GumimiCGM-XcodeProject.zip
+
+      - name: Publish GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            GumimiCGM-unsigned.ipa
+            GumimiCGM-XcodeProject.zip

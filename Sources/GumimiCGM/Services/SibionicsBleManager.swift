@@ -1,0 +1,785 @@
+import Foundation
+import Combine
+@preconcurrency import CoreBluetooth
+#if canImport(UIKit)
+import UIKit
+#endif
+import SibionicsKit
+
+public struct DiscoveredBleDevice: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let name: String
+    public let rssi: Int
+    public let candidateMac: String?
+}
+
+public enum BleConnectionState: Equatable, Sendable {
+    case idle
+    case bluetoothOff(String)
+    case scanning
+    case connecting(String)
+    case authenticating
+    case streaming
+    case needsMacAddress
+    case error(String)
+
+    public var labelRu: String {
+        switch self {
+        case .idle: return "Отключено"
+        case .bluetoothOff(let msg): return msg
+        case .scanning: return "Поиск датчика..."
+        case .connecting(let name): return "Подключение к \(name)..."
+        case .authenticating: return "Авторизация..."
+        case .streaming: return "На связи"
+        case .needsMacAddress: return "Нужен MAC-адрес трансмиттера"
+        case .error(let msg): return msg
+        }
+    }
+
+    public var isConnected: Bool {
+        if case .streaming = self { return true }
+        return false
+    }
+}
+
+public struct BlePacketSample: Sendable {
+    public let index: Int
+    public let eventTimeMs: Int64
+    public let rawMmol: Double
+    public let temperatureC: Double
+    public let impedance: Double
+    public let trend: TrendArrow
+    public let isLive: Bool
+
+    public init(
+        index: Int,
+        eventTimeMs: Int64,
+        rawMmol: Double,
+        temperatureC: Double,
+        impedance: Double = 0.0,
+        trend: TrendArrow,
+        isLive: Bool
+    ) {
+        self.index = index
+        self.eventTimeMs = eventTimeMs
+        self.rawMmol = rawMmol
+        self.temperatureC = temperatureC
+        self.impedance = impedance
+        self.trend = trend
+        self.isLive = isLive
+    }
+}
+
+private final class UncheckedSendableBox<T>: @unchecked Sendable {
+    let value: T
+    init(_ value: T) { self.value = value }
+}
+
+@MainActor
+public final class SibionicsBleManager: NSObject, ObservableObject {
+    private static let uuidServiceFF30 = CBUUID(string: SibionicsBleUUIDs.serviceFF30)
+    private static let uuidNotifyFF31 = CBUUID(string: SibionicsBleUUIDs.charNotifyFF31)
+    private static let uuidWriteFF32 = CBUUID(string: SibionicsBleUUIDs.charWriteFF32)
+    private static let uuidServiceBattery = CBUUID(string: SibionicsBleUUIDs.serviceBattery)
+    private static let uuidBatteryLevel = CBUUID(string: SibionicsBleUUIDs.charBatteryLevel)
+    private static let uuidServiceDeviceInfo = CBUUID(string: SibionicsBleUUIDs.serviceDeviceInfo)
+    private static let uuidSystemId = CBUUID(string: SibionicsBleUUIDs.charSystemId)
+
+    @Published public private(set) var connectionState: BleConnectionState = .idle
+    @Published public private(set) var discoveredDevices: [DiscoveredBleDevice] = []
+    @Published public private(set) var batteryLevel: Int?
+    @Published public private(set) var logs: [String] = []
+
+    public var onSamplesReceived: (@MainActor ([BlePacketSample]) -> Void)?
+    public var onResetConfirmedBySensor: (@MainActor () -> Void)?
+    public var onPeripheralBound: (@MainActor (UUID, String?, String?) -> Void)?
+
+    private var central: CBCentralManager!
+    private var activePeripheral: CBPeripheral?
+    private var notifyChar: CBCharacteristic?
+    private var writeChar: CBCharacteristic?
+    private var batteryChar: CBCharacteristic?
+    private var systemIdChar: CBCharacteristic?
+
+    private var targetSensor: SensorRecord?
+    private var cursorIndex: Int = 1
+    private var authAttemptedThisConnection = false
+    private var chinesePollTimer: Timer?
+    private var candidateMacFromAdv: String?
+    private var candidateMacFromSystemId: String?
+
+    private var batteryReadAttempts = 0
+    private var batterySamples: [Int] = []
+    private var lastActivityDate = Date()
+    #if canImport(UIKit)
+    private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+    private var bgTaskReleaseTimer: Timer?
+    #endif
+
+    private let logFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss.SSS"
+        return f
+    }()
+
+    public override init() {
+        super.init()
+        central = CBCentralManager(
+            delegate: self,
+            queue: .main,
+            options: [
+                CBCentralManagerOptionRestoreIdentifierKey: "com.gumimi.cgm.central",
+                CBCentralManagerOptionShowPowerAlertKey: true,
+            ]
+        )
+    }
+
+    private func log(_ msg: String) {
+        let line = "[\(logFormatter.string(from: Date()))] \(msg)"
+        logs.append(line)
+        if logs.count > 300 { logs.removeFirst(logs.count - 300) }
+    }
+
+    private func holdBackgroundExecutionBurst() {
+        #if canImport(UIKit)
+        bgTaskReleaseTimer?.invalidate()
+        if bgTaskId == .invalid {
+            bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "SibionicsBLE") { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.endBackgroundExecutionBurst()
+                }
+            }
+        }
+        bgTaskReleaseTimer = Timer.scheduledTimer(withTimeInterval: 18.0, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.endBackgroundExecutionBurst()
+            }
+        }
+        #endif
+    }
+
+    private func endBackgroundExecutionBurst() {
+        #if canImport(UIKit)
+        bgTaskReleaseTimer?.invalidate()
+        bgTaskReleaseTimer = nil
+        if bgTaskId != .invalid {
+            UIApplication.shared.endBackgroundTask(bgTaskId)
+            bgTaskId = .invalid
+        }
+        #endif
+    }
+
+    public func clearLogs() { logs.removeAll() }
+
+    public func startScanForWizard() {
+        discoveredDevices.removeAll()
+        guard central.state == .poweredOn else {
+            connectionState = .bluetoothOff("Включите Bluetooth на iPhone")
+            return
+        }
+        connectionState = .scanning
+        log("BLE scan started (wizard)")
+        central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+    }
+
+    public func stopScan() {
+        central.stopScan()
+        if case .scanning = connectionState { connectionState = .idle }
+    }
+
+    public func connect(to sensor: SensorRecord, cursorIndex: Int) {
+        let clampedCursor = max(cursorIndex, 0)
+        if let uuid = UUID(uuidString: sensor.blePeripheralUUID),
+           let active = activePeripheral,
+           active.identifier == uuid {
+            if active.state == .connected {
+                if notifyChar?.isNotifying == true, writeChar != nil {
+                    self.targetSensor = sensor
+                    self.cursorIndex = clampedCursor
+                    self.authAttemptedThisConnection = false
+                    self.lastActivityDate = Date()
+                    log("Re-authenticating active connection for \(sensor.displayName) idx=\(clampedCursor)")
+                    beginAuthenticationOrChinesePoll()
+                    return
+                }
+                self.targetSensor = sensor
+                self.cursorIndex = clampedCursor
+                self.authAttemptedThisConnection = false
+                self.lastActivityDate = Date()
+                self.connectionState = .connecting(sensor.displayName)
+                log("Discovering services on connected peripheral \(uuid.uuidString)")
+                active.discoverServices([Self.uuidServiceFF30, Self.uuidServiceBattery, Self.uuidServiceDeviceInfo])
+                return
+            } else if active.state == .connecting {
+                self.targetSensor = sensor
+                self.cursorIndex = clampedCursor
+                self.lastActivityDate = Date()
+                self.connectionState = .connecting(sensor.displayName)
+                return
+            }
+        }
+
+        self.targetSensor = sensor
+        self.cursorIndex = clampedCursor
+        self.lastActivityDate = Date()
+        disconnectInternal(keepTarget: true)
+
+        guard central.state == .poweredOn else {
+            connectionState = .bluetoothOff("Bluetooth выключен")
+            return
+        }
+
+        if let uuid = UUID(uuidString: sensor.blePeripheralUUID),
+           let known = central.retrievePeripherals(withIdentifiers: [uuid]).first {
+            log("Connecting to saved peripheral \(uuid.uuidString)")
+            attachAndConnect(known)
+            return
+        }
+
+        connectionState = .scanning
+        log("Scanning for sensor \(sensor.displayName) (\(sensor.bleName))")
+        #if canImport(UIKit)
+        let inBackground = UIApplication.shared.applicationState == .background
+        #else
+        let inBackground = false
+        #endif
+        central.scanForPeripherals(
+            withServices: inBackground ? [Self.uuidServiceFF30] : nil,
+            options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
+        )
+    }
+
+    public func ensureHealthyConnection() {
+        guard let s = targetSensor, central.state == .poweredOn else { return }
+        let elapsed = Date().timeIntervalSince(lastActivityDate)
+        switch connectionState {
+        case .idle:
+            log("Watchdog: idle with target -> reconnecting")
+            connect(to: s, cursorIndex: cursorIndex)
+        case .error:
+            if elapsed > 15 {
+                log("Watchdog: retrying after error")
+                connect(to: s, cursorIndex: cursorIndex)
+            }
+        case .connecting:
+            // Do not cancel an active pending CoreBluetooth connect() — iOS wakes the app when the transmitter advertises.
+            if activePeripheral == nil || activePeripheral?.state == .disconnected {
+                log("Watchdog: peripheral not pending connect -> reconnecting")
+                connect(to: s, cursorIndex: cursorIndex)
+            }
+        case .authenticating:
+            if elapsed > 35 {
+                log("Watchdog: stalled in \(connectionState.labelRu) -> reconnecting")
+                disconnectInternal(keepTarget: true)
+                connect(to: s, cursorIndex: cursorIndex)
+            }
+        case .streaming:
+            if elapsed > 180 {
+                if let p = activePeripheral, p.state == .connected, let wc = writeChar {
+                    log("Watchdog: no packets for 3m -> polling idx=\(cursorIndex)")
+                    lastActivityDate = Date()
+                    if s.variant.prefersChineseProtocol {
+                        writePacket(
+                            SibionicsProtocol.buildChineseDataRequest(lastIndex: cursorIndex, macAddress: resolvedMacBytes(for: s)),
+                            to: p,
+                            char: wc,
+                            label: "WATCHDOG_CN(\(cursorIndex))"
+                        )
+                    } else {
+                        writePacket(
+                            SibionicsProtocol.buildDataRequestPacket(lastIndex: cursorIndex),
+                            to: p,
+                            char: wc,
+                            label: "WATCHDOG_REQ(\(cursorIndex))"
+                        )
+                    }
+                } else {
+                    log("Watchdog: streaming peripheral disconnected -> reconnecting")
+                    connect(to: s, cursorIndex: cursorIndex)
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    public func updateCursor(_ nextIndex: Int) {
+        cursorIndex = max(nextIndex, 0)
+    }
+
+    public func disconnect() {
+        targetSensor = nil
+        disconnectInternal(keepTarget: false)
+        connectionState = .idle
+    }
+
+    private func disconnectInternal(keepTarget: Bool) {
+        chinesePollTimer?.invalidate()
+        chinesePollTimer = nil
+        central.stopScan()
+        if let p = activePeripheral {
+            central.cancelPeripheralConnection(p)
+        }
+        activePeripheral = nil
+        notifyChar = nil
+        writeChar = nil
+        batteryChar = nil
+        systemIdChar = nil
+        authAttemptedThisConnection = false
+        batteryReadAttempts = 0
+        batterySamples.removeAll()
+        if !keepTarget { targetSensor = nil }
+    }
+
+    private func attachAndConnect(_ peripheral: CBPeripheral) {
+        central.stopScan()
+        activePeripheral = peripheral
+        peripheral.delegate = self
+        authAttemptedThisConnection = false
+        batteryReadAttempts = 0
+        batterySamples.removeAll()
+        lastActivityDate = Date()
+        let name = peripheral.name ?? targetSensor?.displayName ?? "Sibionics"
+        connectionState = .connecting(name)
+        central.connect(peripheral, options: [
+            CBConnectPeripheralOptionNotifyOnDisconnectionKey: true,
+            CBConnectPeripheralOptionNotifyOnNotificationKey: true
+        ])
+    }
+
+    @discardableResult
+    public func sendResetCommand() -> Bool {
+        guard let sensor = targetSensor, let p = activePeripheral, let wc = writeChar else {
+            log("Reset aborted: not connected")
+            return false
+        }
+        let packet = SibionicsProtocol.buildMaintenanceResetPacket(variant: sensor.variant)
+        writePacket(packet, to: p, char: wc, label: "RESET")
+        return true
+    }
+
+    private func writePacket(_ data: Data, to peripheral: CBPeripheral, char: CBCharacteristic, label: String) {
+        let type: CBCharacteristicWriteType = char.properties.contains(.write) ? .withResponse : .withoutResponse
+        log("TX [\(label)] (\(data.count)B): \(SibionicsProtocol.toHex(data))")
+        peripheral.writeValue(data, for: char, type: type)
+    }
+
+    private func resolvedMacBytes(for sensor: SensorRecord) -> Data? {
+        if let explicit = SibionicsProtocol.macBytes(sensor.macAddress) { return explicit }
+        if let sys = SibionicsProtocol.macBytes(candidateMacFromSystemId) { return sys }
+        if let adv = SibionicsProtocol.macBytes(candidateMacFromAdv) { return adv }
+        return nil
+    }
+
+    private func beginAuthenticationOrChinesePoll() {
+        guard let sensor = targetSensor, let p = activePeripheral, let wc = writeChar else { return }
+        if sensor.variant.prefersChineseProtocol {
+            connectionState = .streaming
+            let req = SibionicsProtocol.buildChineseDataRequest(lastIndex: cursorIndex, macAddress: resolvedMacBytes(for: sensor))
+            writePacket(req, to: p, char: wc, label: "CN_REQ(\(cursorIndex))")
+            chinesePollTimer?.invalidate()
+            chinesePollTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, let s = self.targetSensor, let periph = self.activePeripheral, let w = self.writeChar else { return }
+                    let pkt = SibionicsProtocol.buildChineseDataRequest(lastIndex: self.cursorIndex, macAddress: self.resolvedMacBytes(for: s))
+                    self.writePacket(pkt, to: periph, char: w, label: "CN_POLL(\(self.cursorIndex))")
+                }
+            }
+            return
+        }
+
+        guard !authAttemptedThisConnection else { return }
+        authAttemptedThisConnection = true
+        guard let sessionKey = SibionicsProtocol.deriveSessionKey(variant: sensor.variant) else {
+            connectionState = .error("Ошибка ключа сессии")
+            return
+        }
+        let mac = resolvedMacBytes(for: sensor)
+        log("Authenticating \(sensor.variant.rawValue) with MAC=\(mac.map { SibionicsProtocol.toHex($0) } ?? "00:00:00:00:00:00 (fallback)")")
+        connectionState = .authenticating
+        let pkt = SibionicsProtocol.buildAuthPacket(macAddress: mac, sessionKey: sessionKey)
+        writePacket(pkt, to: p, char: wc, label: "AUTH")
+    }
+
+    private func handleNotification(_ data: Data) {
+        lastActivityDate = Date()
+        holdBackgroundExecutionBurst()
+        log("RX (\(data.count)B): \(SibionicsProtocol.toHex(data))")
+        guard let sensor = targetSensor, let p = activePeripheral, let wc = writeChar else { return }
+
+        if sensor.variant.prefersChineseProtocol {
+            switch SibionicsProtocol.parseChinese(data) {
+            case .chineseData(let entries):
+                connectionState = .streaming
+                let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                let mapped = entries.map { e in
+                    BlePacketSample(
+                        index: e.index,
+                        eventTimeMs: e.eventTimeMs(nowMs: nowMs),
+                        rawMmol: e.rawMmol,
+                        temperatureC: e.temperatureC,
+                        impedance: Double(e.rawImpedance),
+                        trend: .notDetermined,
+                        isLive: e.isLive
+                    )
+                }
+                if !mapped.isEmpty { onSamplesReceived?(mapped) }
+            case .chineseEcho:
+                log("CN echo received")
+            case .v120AuthRequired:
+                connectionState = .needsMacAddress
+                log("Sensor requested auth (V120 marker)")
+            case .checksumError:
+                log("Checksum error on CN packet")
+            default:
+                break
+            }
+            return
+        }
+
+        switch SibionicsProtocol.parseV120(data) {
+        case .handshake(let resp):
+            switch resp {
+            case .authAccepted:
+                log("Auth accepted -> sending activation")
+                writePacket(SibionicsProtocol.buildActivationPacket(), to: p, char: wc, label: "ACTIVATE")
+            case .timeSyncNeeded:
+                log("Activation ACK -> sending time sync")
+                writePacket(SibionicsProtocol.buildTimeSyncPacket(), to: p, char: wc, label: "TIME_SYNC")
+            case .dataRequested:
+                log("Time sync ACK -> requesting data idx=\(cursorIndex)")
+                writePacket(SibionicsProtocol.buildDataRequestPacket(lastIndex: cursorIndex), to: p, char: wc, label: "DATA_REQ(\(cursorIndex))")
+            case .streamingReady:
+                connectionState = .streaming
+                log("V120 streaming ready")
+            }
+        case .v120Data(let entries):
+            connectionState = .streaming
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let mapped = entries.map { e in
+                BlePacketSample(
+                    index: e.index,
+                    eventTimeMs: e.eventTimeMs,
+                    rawMmol: e.rawMmol,
+                    temperatureC: e.temperatureC,
+                    impedance: Double(e.rawImpedance),
+                    trend: e.trend,
+                    isLive: e.isLive(nowMs: nowMs)
+                )
+            }
+            if !mapped.isEmpty { onSamplesReceived?(mapped) }
+        case .v120AuthRequired:
+            log("V120 Auth rejected / required!")
+            if SibionicsProtocol.macBytes(sensor.macAddress) == nil {
+                connectionState = .needsMacAddress
+                targetSensor = nil
+                central.cancelPeripheralConnection(p)
+            } else {
+                connectionState = .error("Отклонена авторизация (проверьте MAC и выберите правильный тип датчика)")
+            }
+        case .checksumError(let plain):
+            log("Checksum error on V120 packet: \(SibionicsProtocol.toHex(plain))")
+        case .unknown(let plain):
+            if plain.count >= 2 && plain[1] == 0x10 {
+                log("Reset ACK received from sensor!")
+                onResetConfirmedBySensor?()
+            } else {
+                log("Unknown packet: \(SibionicsProtocol.toHex(plain))")
+            }
+        case .chineseData, .chineseEcho:
+            break
+        }
+    }
+
+    private func handleBatteryValue(_ data: Data) {
+        batteryReadAttempts += 1
+        if let pct = SibionicsBattery.parsePercent(data) {
+            batterySamples.append(pct)
+            if batteryLevel != pct {
+                log("Battery level sample #\(batteryReadAttempts): \(pct)%")
+            }
+            batteryLevel = pct
+        }
+        let decision = SibionicsBattery.stabilizationDecision(attemptCount: batteryReadAttempts, successfulSamples: batterySamples)
+        if decision == .continueReading && connectionState == .streaming {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 60.0) { [weak self] in
+                guard let self, let p = self.activePeripheral, let bc = self.batteryChar, p.state == .connected, self.connectionState == .streaming else { return }
+                p.readValue(for: bc)
+            }
+        }
+    }
+
+    nonisolated private static func extractCandidateMac(fromManufacturerData mfg: Data?) -> String? {
+        guard let mfg else { return nil }
+        let bytes = Array(mfg)
+        // Common BLE CGM advertising patterns: [2B companyId + 6B MAC] or [6B MAC]
+        if bytes.count == 8 {
+            return bytes[2..<8].map { String(format: "%02X", $0) }.joined(separator: ":")
+        }
+        if bytes.count == 6 {
+            return bytes.map { String(format: "%02X", $0) }.joined(separator: ":")
+        }
+        return nil
+    }
+}
+
+extension SibionicsBleManager: CBCentralManagerDelegate {
+    nonisolated public func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        let restoredList = (dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral]) ?? []
+        let firstBox = restoredList.first.map { UncheckedSendableBox($0) }
+        let count = restoredList.count
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.log("CoreBluetooth restored \(count) peripheral(s) in background")
+            if let first = firstBox?.value {
+                self.activePeripheral = first
+                first.delegate = self
+                self.lastActivityDate = Date()
+                if first.state == .connected {
+                    first.discoverServices([
+                        Self.uuidServiceFF30,
+                        Self.uuidServiceBattery,
+                        Self.uuidServiceDeviceInfo
+                    ])
+                }
+            }
+        }
+    }
+
+    nonisolated public func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        let rawState = central.state.rawValue
+        Task { @MainActor [weak self] in
+            guard let self, let state = CBManagerState(rawValue: rawState) else { return }
+            switch state {
+            case .poweredOn:
+                if let active = self.activePeripheral {
+                    if active.state == .disconnected && self.targetSensor != nil {
+                        self.log("Reconnecting restored peripheral \(active.identifier.uuidString)")
+                        self.connectionState = .connecting(self.targetSensor?.displayName ?? "Sibionics")
+                        self.central.connect(active, options: [CBConnectPeripheralOptionNotifyOnDisconnectionKey: true])
+                    }
+                } else if let s = self.targetSensor {
+                    self.connect(to: s, cursorIndex: self.cursorIndex)
+                }
+            case .poweredOff:
+                self.connectionState = .bluetoothOff("Включите Bluetooth на iPhone")
+            case .unauthorized:
+                self.connectionState = .bluetoothOff("Нет разрешения Bluetooth (см. Настройки iOS)")
+            case .unsupported:
+                self.connectionState = .bluetoothOff("Bluetooth LE не поддерживается")
+            default:
+                break
+            }
+        }
+    }
+
+    nonisolated public func centralManager(
+        _ central: CBCentralManager,
+        didDiscover peripheral: CBPeripheral,
+        advertisementData: [String: Any],
+        rssi RSSI: NSNumber
+    ) {
+        let advName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name ?? ""
+        let serviceUUIDs = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? []
+        let hasFF30 = serviceUUIDs.contains(Self.uuidServiceFF30)
+        let looksLikeSibionics = hasFF30 ||
+            SibionicsSensitivity.isSibionics2TransmitterName(advName) ||
+            advName.uppercased().contains("SIBIO") ||
+            advName.uppercased().hasPrefix("LT")
+
+        guard looksLikeSibionics else { return }
+
+        let peripheralId = peripheral.identifier
+        let rssiValue = RSSI.intValue
+        let mfgData = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
+        let candMac = Self.extractCandidateMac(fromManufacturerData: mfgData)
+        let periphBox = UncheckedSendableBox(peripheral)
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let resolvedPeripheral = periphBox.value
+            if let idx = self.discoveredDevices.firstIndex(where: { $0.id == peripheralId }) {
+                self.discoveredDevices[idx] = DiscoveredBleDevice(id: peripheralId, name: advName.isEmpty ? "Sibionics" : advName, rssi: rssiValue, candidateMac: candMac)
+            } else {
+                self.discoveredDevices.append(DiscoveredBleDevice(id: peripheralId, name: advName.isEmpty ? "Sibionics" : advName, rssi: rssiValue, candidateMac: candMac))
+            }
+
+            if let target = self.targetSensor {
+                let normAdv = SibionicsSensitivity.normalizeBleName(advName)
+                let normTarget = SibionicsSensitivity.normalizeBleName(target.bleName)
+                let matched = (!normTarget.isEmpty && (normAdv == normTarget || normAdv.hasSuffix(String(normTarget.suffix(6)))))
+                    || peripheralId.uuidString == target.blePeripheralUUID
+                    || (target.bleName.isEmpty && SibionicsSensitivity.isSibionics2TransmitterName(advName))
+                if matched {
+                    self.candidateMacFromAdv = candMac
+                    self.onPeripheralBound?(peripheralId, advName, candMac)
+                    self.attachAndConnect(resolvedPeripheral)
+                }
+            }
+        }
+    }
+
+    nonisolated public func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        let peripheralId = peripheral.identifier
+        let periphIdStr = peripheral.name ?? peripheral.identifier.uuidString
+        let periphBox = UncheckedSendableBox(peripheral)
+        Task { @MainActor [weak self] in
+            guard let self, self.activePeripheral?.identifier == peripheralId else { return }
+            self.lastActivityDate = Date()
+            self.holdBackgroundExecutionBurst()
+            self.log("Connected to \(periphIdStr)")
+            periphBox.value.discoverServices([
+                Self.uuidServiceFF30,
+                Self.uuidServiceBattery,
+                Self.uuidServiceDeviceInfo
+            ])
+        }
+    }
+
+    nonisolated public func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        let peripheralId = peripheral.identifier
+        let errText = error?.localizedDescription ?? "unknown"
+        let periphBox = UncheckedSendableBox(peripheral)
+        Task { @MainActor [weak self] in
+            guard let self, self.activePeripheral?.identifier == peripheralId else { return }
+            self.lastActivityDate = Date()
+            self.log("Failed to connect: \(errText)")
+            if self.targetSensor != nil {
+                self.central.connect(periphBox.value, options: [
+                    CBConnectPeripheralOptionNotifyOnDisconnectionKey: true,
+                    CBConnectPeripheralOptionNotifyOnNotificationKey: true
+                ])
+            } else {
+                self.activePeripheral = nil
+            }
+        }
+    }
+
+    nonisolated public func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        let peripheralId = peripheral.identifier
+        let errText = error?.localizedDescription ?? "clean"
+        let periphBox = UncheckedSendableBox(peripheral)
+        Task { @MainActor [weak self] in
+            guard let self, self.activePeripheral?.identifier == peripheralId else { return }
+            self.lastActivityDate = Date()
+            self.holdBackgroundExecutionBurst()
+            self.log("Disconnected: \(errText)")
+            self.notifyChar = nil
+            self.writeChar = nil
+            self.batteryChar = nil
+            self.systemIdChar = nil
+            self.authAttemptedThisConnection = false
+            self.batteryReadAttempts = 0
+            self.batterySamples.removeAll()
+            self.chinesePollTimer?.invalidate()
+            if let s = self.targetSensor {
+                self.connectionState = .connecting(s.displayName)
+                self.central.connect(periphBox.value, options: [
+                    CBConnectPeripheralOptionNotifyOnDisconnectionKey: true,
+                    CBConnectPeripheralOptionNotifyOnNotificationKey: true
+                ])
+            } else {
+                self.activePeripheral = nil
+                self.connectionState = .idle
+            }
+        }
+    }
+}
+
+extension SibionicsBleManager: CBPeripheralDelegate {
+    nonisolated public func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        let peripheralId = peripheral.identifier
+        let periphBox = UncheckedSendableBox(peripheral)
+        Task { @MainActor [weak self] in
+            guard let self, self.activePeripheral?.identifier == peripheralId else { return }
+            let p = periphBox.value
+            guard let services = p.services else { return }
+            for svc in services {
+                if svc.uuid == Self.uuidServiceFF30 {
+                    p.discoverCharacteristics([
+                        Self.uuidNotifyFF31,
+                        Self.uuidWriteFF32
+                    ], for: svc)
+                } else if svc.uuid == Self.uuidServiceBattery {
+                    p.discoverCharacteristics([Self.uuidBatteryLevel], for: svc)
+                } else if svc.uuid == Self.uuidServiceDeviceInfo {
+                    p.discoverCharacteristics([Self.uuidSystemId], for: svc)
+                }
+            }
+        }
+    }
+
+    nonisolated public func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        let peripheralId = peripheral.identifier
+        let serviceUuid = service.uuid.uuidString
+        let periphBox = UncheckedSendableBox(peripheral)
+        Task { @MainActor [weak self] in
+            guard let self, self.activePeripheral?.identifier == peripheralId else { return }
+            let p = periphBox.value
+            let targetServiceUuid = CBUUID(string: serviceUuid)
+            guard let svc = p.services?.first(where: { $0.uuid == targetServiceUuid }),
+                  let chars = svc.characteristics else { return }
+            for ch in chars {
+                if ch.uuid == Self.uuidNotifyFF31 {
+                    self.notifyChar = ch
+                    p.setNotifyValue(true, for: ch)
+                } else if ch.uuid == Self.uuidWriteFF32 {
+                    self.writeChar = ch
+                } else if ch.uuid == Self.uuidBatteryLevel {
+                    self.batteryChar = ch
+                    p.readValue(for: ch)
+                } else if ch.uuid == Self.uuidSystemId {
+                    self.systemIdChar = ch
+                    p.readValue(for: ch)
+                }
+            }
+            if let n = self.notifyChar, n.isNotifying, self.writeChar != nil {
+                self.beginAuthenticationOrChinesePoll()
+            }
+        }
+    }
+
+    nonisolated public func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        let peripheralId = peripheral.identifier
+        let charUuid = characteristic.uuid.uuidString
+        let notifying = characteristic.isNotifying
+        let errText = error?.localizedDescription
+        Task { @MainActor [weak self] in
+            guard let self, self.activePeripheral?.identifier == peripheralId else { return }
+            if let errText {
+                self.log("Notification state error (\(charUuid)): \(errText)")
+            }
+            if CBUUID(string: charUuid) == Self.uuidNotifyFF31 && notifying {
+                self.log("FF31 notify enabled")
+                if self.writeChar != nil {
+                    self.beginAuthenticationOrChinesePoll()
+                }
+            }
+        }
+    }
+
+    nonisolated public func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard let value = characteristic.value else { return }
+        let peripheralId = peripheral.identifier
+        let charUuid = characteristic.uuid.uuidString
+        Task { @MainActor [weak self] in
+            guard let self, self.activePeripheral?.identifier == peripheralId else { return }
+            let targetUuid = CBUUID(string: charUuid)
+            if targetUuid == Self.uuidNotifyFF31 {
+                self.handleNotification(value)
+            } else if targetUuid == Self.uuidBatteryLevel {
+                self.handleBatteryValue(value)
+            } else if targetUuid == Self.uuidSystemId, value.count >= 6 {
+                let b = Array(value)
+                let macStr: String
+                if b.count == 8 && b[3] == 0xFF && b[4] == 0xFE {
+                    macStr = [b[7], b[6], b[5], b[2], b[1], b[0]].map { String(format: "%02X", $0) }.joined(separator: ":")
+                } else {
+                    macStr = b.prefix(6).map { String(format: "%02X", $0) }.joined(separator: ":")
+                }
+                self.candidateMacFromSystemId = macStr
+                self.log("GATT System ID candidate MAC: \(macStr)")
+            }
+        }
+    }
+}
