@@ -15,9 +15,20 @@ public enum SibionicsProbeSensitivity {
         }
         guard (values[7] + values[11]) % 32 == 1 else { return nil }
 
-        let batch = (0..<4).map { (values[$0] + values[$0 + 8]) % 32 }
-        let sens = (0..<3).map { (values[$0] + values[$0 + 4] + values[$0 + 8]) % 32 }
-        let checksum = (batch.reduce(0, +) + values[8..<12].reduce(0, +) + sens.reduce(0, +)) % 1024
+        var batch: [Int] = []
+        batch.reserveCapacity(4)
+        for i in 0..<4 {
+            batch.append((values[i] + values[i + 8]) % 32)
+        }
+        var sens: [Int] = []
+        sens.reserveCapacity(3)
+        for i in 0..<3 {
+            sens.append((values[i] + values[i + 4] + values[i + 8]) % 32)
+        }
+        let batchSum = batch.reduce(0, +)
+        let tailSum = values[8..<12].reduce(0, +)
+        let sensSum = sens.reduce(0, +)
+        let checksum = (batchSum + tailSum + sensSum) % 1024
         guard checksum == values[12] * 32 + values[13] else { return nil }
 
         let batchBits = permute(batch, order: identityBits)
