@@ -1,8 +1,28 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+
+@MainActor
+final class GumimiAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        // Eagerly instantiate AppStateViewModel + CBCentralManager so iOS CoreBluetooth
+        // background relaunches (willRestoreState) work even before any SwiftUI scene mounts.
+        let state = AppStateViewModel.shared
+        state.alarmManager.ensureKeepAliveRunning()
+        return true
+    }
+}
+#endif
 
 @main
 struct GumimiCGMApp: App {
-    @StateObject private var appState = AppStateViewModel()
+    #if canImport(UIKit)
+    @UIApplicationDelegateAdaptor(GumimiAppDelegate.self) private var appDelegate
+    #endif
+    @ObservedObject private var appState = AppStateViewModel.shared
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {

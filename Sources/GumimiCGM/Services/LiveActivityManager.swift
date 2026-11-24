@@ -13,6 +13,10 @@ public final class LiveActivityManager: ObservableObject {
     @Published public private(set) var isActive: Bool = false
     @Published public private(set) var lastStatusRu: String = "Выключено"
 
+    private var activeActivityId: String?
+    private var isRequestingActivity: Bool = false
+    private var lastActivityRequestDate: Date?
+
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
@@ -62,22 +66,37 @@ public final class LiveActivityManager: ObservableObject {
 
         let staleDate = Date(timeIntervalSince1970: Double(r.timestampMs) / 1000.0).addingTimeInterval(15 * 60)
         let content = ActivityContent(state: state, staleDate: staleDate)
-        let activeList = Activity<GumimiLiveActivityAttributes>.activities.filter {
+
+        let allActivities = Activity<GumimiLiveActivityAttributes>.activities
+
+        // Immediately clear any ended/dismissed activities so iOS never leaves stacked stale cards on the Lock Screen
+        for ended in allActivities where ended.activityState == .ended || ended.activityState == .dismissed {
+            Task { await ended.end(nil, dismissalPolicy: .immediate) }
+        }
+
+        let liveCandidates = allActivities.filter {
             $0.activityState == .active || $0.activityState == .stale
         }
 
-        if let current = activeList.first {
+        let chosen: Activity<GumimiLiveActivityAttributes>?
+        if let trackedId = activeActivityId, let matched = liveCandidates.first(where: { $0.id == trackedId }) {
+            chosen = matched
+        } else {
+            // Keep only the newest live activity if multiple exist
+            chosen = liveCandidates.last
+        }
+
+        if let current = chosen {
+            activeActivityId = current.id
             isActive = true
+            // Immediately dismiss every other duplicate live activity
+            for extra in liveCandidates where extra.id != current.id {
+                Task { await extra.end(nil, dismissalPolicy: .immediate) }
+            }
             Task {
                 await current.update(content)
                 await MainActor.run {
                     self.lastStatusRu = "Обновлено в \(Self.timeFormatter.string(from: Date())) (\(state.displayValue) \(state.trendSymbol))"
-                }
-            }
-            // End any duplicate stray activities
-            if activeList.count > 1 {
-                for extra in activeList.dropFirst() {
-                    Task { await extra.end(nil, dismissalPolicy: .immediate) }
                 }
             }
             return
@@ -96,12 +115,22 @@ public final class LiveActivityManager: ObservableObject {
             return
         }
 
+        // Prevent rapid double-starts from creating duplicate banners on the Lock Screen
+        if isRequestingActivity { return }
+        if let lastReq = lastActivityRequestDate, Date().timeIntervalSince(lastReq) < 3.0 {
+            return
+        }
+        isRequestingActivity = true
+        lastActivityRequestDate = Date()
+        defer { isRequestingActivity = false }
+
         do {
-            _ = try Activity.request(
+            let created = try Activity.request(
                 attributes: GumimiLiveActivityAttributes(sensorName: sensorName),
                 content: content,
                 pushType: nil
             )
+            activeActivityId = created.id
             isActive = true
             lastStatusRu = "Активно (\(state.displayValue) \(state.trendSymbol))"
         } catch {
@@ -123,6 +152,7 @@ public final class LiveActivityManager: ObservableObject {
             }
         }
         #endif
+        activeActivityId = nil
         isActive = false
         lastStatusRu = "Выключено"
     }

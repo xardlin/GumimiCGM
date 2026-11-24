@@ -7,6 +7,8 @@ import WidgetKit
 
 @MainActor
 public final class AppStateViewModel: ObservableObject {
+    public static let shared = AppStateViewModel()
+
     public let store = SQLiteStore()
     public let bleManager = SibionicsBleManager()
     public let alarmManager = NotificationAndAudioAlarmManager()
@@ -478,6 +480,9 @@ public final class AppStateViewModel: ObservableObject {
     // MARK: - BLE Sample Processing & 4+ Week Reset Epoch Transition
 
     private func ingestBleSamples(_ samples: [BlePacketSample]) {
+        if backgroundKeepAliveEnabled && !isBleManuallyPaused {
+            alarmManager.ensureKeepAliveRunning()
+        }
         guard var sensor = activeSensor, !samples.isEmpty else { return }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
 

@@ -227,12 +227,15 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
         self.targetSensor = sensor
         self.cursorIndex = clampedCursor
         self.lastActivityDate = Date()
-        disconnectInternal(keepTarget: true)
 
         guard central.state == .poweredOn else {
-            connectionState = .bluetoothOff("Bluetooth выключен")
+            if central.state == .poweredOff {
+                connectionState = .bluetoothOff("Bluetooth выключен")
+            }
             return
         }
+
+        disconnectInternal(keepTarget: true)
 
         if let uuid = UUID(uuidString: sensor.blePeripheralUUID),
            let known = central.retrievePeripherals(withIdentifiers: [uuid]).first {
@@ -584,19 +587,50 @@ extension SibionicsBleManager: CBCentralManagerDelegate {
         let count = restoredList.count
         Task { @MainActor [weak self] in
             guard let self else { return }
+            self.holdBackgroundExecutionBurst()
             self.log("CoreBluetooth restored \(count) peripheral(s) in background")
             if let first = firstBox?.value {
                 self.activePeripheral = first
                 first.delegate = self
                 self.lastActivityDate = Date()
-                if first.state == .connected {
-                    first.discoverServices([
-                        Self.uuidServiceFF30,
-                        Self.uuidServiceBattery,
-                        Self.uuidServiceDeviceInfo
-                    ])
+                if self.central.state == .poweredOn {
+                    self.resumeRestoredPeripheral(first)
                 }
             }
+        }
+    }
+
+    private func resumeRestoredPeripheral(_ peripheral: CBPeripheral) {
+        if peripheral.state == .connected {
+            if let services = peripheral.services,
+               let ff30 = services.first(where: { $0.uuid == Self.uuidServiceFF30 }),
+               let chars = ff30.characteristics {
+                for ch in chars {
+                    if ch.uuid == Self.uuidNotifyFF31 { self.notifyChar = ch }
+                    else if ch.uuid == Self.uuidWriteFF32 { self.writeChar = ch }
+                }
+                if let n = self.notifyChar, n.isNotifying, self.writeChar != nil {
+                    self.connectionState = .streaming
+                    self.streamingEnteredDate = Date()
+                    self.log("Resumed already-notifying FF31 peripheral in background")
+                    return
+                }
+            }
+            self.connectionState = .connecting(self.targetSensor?.displayName ?? peripheral.name ?? "Sibionics")
+            peripheral.discoverServices([
+                Self.uuidServiceFF30,
+                Self.uuidServiceBattery,
+                Self.uuidServiceDeviceInfo
+            ])
+        } else if peripheral.state == .disconnected && self.targetSensor != nil {
+            self.log("Reconnecting restored peripheral \(peripheral.identifier.uuidString)")
+            self.connectionState = .connecting(self.targetSensor?.displayName ?? peripheral.name ?? "Sibionics")
+            self.central.connect(peripheral, options: [
+                CBConnectPeripheralOptionNotifyOnDisconnectionKey: true,
+                CBConnectPeripheralOptionNotifyOnNotificationKey: true
+            ])
+        } else if peripheral.state == .connecting {
+            self.connectionState = .connecting(self.targetSensor?.displayName ?? peripheral.name ?? "Sibionics")
         }
     }
 
@@ -607,11 +641,7 @@ extension SibionicsBleManager: CBCentralManagerDelegate {
             switch state {
             case .poweredOn:
                 if let active = self.activePeripheral {
-                    if active.state == .disconnected && self.targetSensor != nil {
-                        self.log("Reconnecting restored peripheral \(active.identifier.uuidString)")
-                        self.connectionState = .connecting(self.targetSensor?.displayName ?? "Sibionics")
-                        self.central.connect(active, options: [CBConnectPeripheralOptionNotifyOnDisconnectionKey: true])
-                    }
+                    self.resumeRestoredPeripheral(active)
                 } else if let s = self.targetSensor {
                     self.connect(to: s, cursorIndex: self.cursorIndex)
                 }
