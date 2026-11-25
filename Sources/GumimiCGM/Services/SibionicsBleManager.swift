@@ -70,11 +70,6 @@ public struct BlePacketSample: Sendable {
     }
 }
 
-private final class UncheckedSendableBox<T>: @unchecked Sendable {
-    let value: T
-    init(_ value: T) { self.value = value }
-}
-
 @MainActor
 public final class SibionicsBleManager: NSObject, ObservableObject {
     private static let uuidServiceFF30 = CBUUID(string: SibionicsBleUUIDs.serviceFF30)
@@ -84,6 +79,13 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
     private static let uuidBatteryLevel = CBUUID(string: SibionicsBleUUIDs.charBatteryLevel)
     private static let uuidServiceDeviceInfo = CBUUID(string: SibionicsBleUUIDs.serviceDeviceInfo)
     private static let uuidSystemId = CBUUID(string: SibionicsBleUUIDs.charSystemId)
+    private static let maxPersistedLogBytes = 64 * 1024
+    private static let keptPersistedLogLines = 200
+
+    private static var diagLogURL: URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("ble_diag.log")
+    }
 
     @Published public private(set) var connectionState: BleConnectionState = .idle
     @Published public private(set) var discoveredDevices: [DiscoveredBleDevice] = []
@@ -129,6 +131,7 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
 
     public override init() {
         super.init()
+        loadPersistedLogs()
         central = CBCentralManager(
             delegate: self,
             queue: .main,
@@ -139,10 +142,53 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
         )
     }
 
+    public func appendExternalLog(_ msg: String) {
+        log(msg)
+    }
+
     private func log(_ msg: String) {
         let line = "[\(logFormatter.string(from: Date()))] \(msg)"
         logs.append(line)
         if logs.count > 300 { logs.removeFirst(logs.count - 300) }
+        appendPersistedLog(line)
+    }
+
+    private func loadPersistedLogs() {
+        guard let url = Self.diagLogURL,
+              let content = try? String(contentsOf: url, encoding: .utf8) else { return }
+        let loaded = content.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        if loaded.count > 150 {
+            logs = Array(loaded.suffix(150))
+        } else {
+            logs = loaded
+        }
+    }
+
+    private func appendPersistedLog(_ line: String) {
+        guard let url = Self.diagLogURL else { return }
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: url.path) {
+            try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            #if os(iOS)
+            let attrs: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+            fm.createFile(atPath: url.path, contents: Data((line + "\n").utf8), attributes: attrs)
+            #else
+            fm.createFile(atPath: url.path, contents: Data((line + "\n").utf8), attributes: nil)
+            #endif
+            return
+        }
+        if let fh = try? FileHandle(forWritingTo: url) {
+            _ = try? fh.seekToEnd()
+            try? fh.write(contentsOf: Data((line + "\n").utf8))
+            try? fh.close()
+        }
+        if let attrs = try? fm.attributesOfItem(atPath: url.path),
+           let size = (attrs[.size] as? NSNumber)?.intValue,
+           size > Self.maxPersistedLogBytes,
+           let text = try? String(contentsOf: url, encoding: .utf8) {
+            let trimmed = text.split(separator: "\n", omittingEmptySubsequences: true).suffix(Self.keptPersistedLogLines)
+            try? (trimmed.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+        }
     }
 
     private func holdBackgroundExecutionBurst() {
@@ -150,12 +196,12 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
         bgTaskReleaseTimer?.invalidate()
         if bgTaskId == .invalid {
             bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "SibionicsBLE") { [weak self] in
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     self?.endBackgroundExecutionBurst()
                 }
             }
         }
-        bgTaskReleaseTimer = Timer.scheduledTimer(withTimeInterval: 18.0, repeats: false) { [weak self] _ in
+        bgTaskReleaseTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.endBackgroundExecutionBurst()
             }
@@ -174,7 +220,12 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
         #endif
     }
 
-    public func clearLogs() { logs.removeAll() }
+    public func clearLogs() {
+        logs.removeAll()
+        if let url = Self.diagLogURL {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
 
     public func startScanForWizard() {
         discoveredDevices.removeAll()
@@ -526,12 +577,16 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
             }
             if !mapped.isEmpty { onSamplesReceived?(mapped) }
         case .v120AuthRequired:
-            log("V120 Auth rejected / required!")
             if SibionicsProtocol.macBytes(sensor.macAddress) == nil {
+                log("V120 Auth rejected / required!")
                 connectionState = .needsMacAddress
                 targetSensor = nil
                 central.cancelPeripheralConnection(p)
+            } else if !authAttemptedThisConnection {
+                log("V120 auth required on restored link -> re-authenticating")
+                beginAuthenticationOrChinesePoll()
             } else {
+                log("V120 Auth rejected / required!")
                 connectionState = .error("Отклонена авторизация (проверьте MAC и выберите правильный тип датчика)")
             }
         case .checksumError(let plain):
@@ -582,18 +637,15 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
 
 extension SibionicsBleManager: CBCentralManagerDelegate {
     nonisolated public func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
-        let restoredList = (dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral]) ?? []
-        let firstBox = restoredList.first.map { UncheckedSendableBox($0) }
-        let count = restoredList.count
-        Task { @MainActor [weak self] in
-            guard let self else { return }
+        MainActor.assumeIsolated {
+            let restoredList = (dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral]) ?? []
             self.holdBackgroundExecutionBurst()
-            self.log("CoreBluetooth restored \(count) peripheral(s) in background")
-            if let first = firstBox?.value {
+            self.log("CoreBluetooth restored \(restoredList.count) peripheral(s) in background")
+            if let first = restoredList.first {
                 self.activePeripheral = first
                 first.delegate = self
                 self.lastActivityDate = Date()
-                if self.central.state == .poweredOn {
+                if central.state == .poweredOn {
                     self.resumeRestoredPeripheral(first)
                 }
             }
@@ -609,10 +661,30 @@ extension SibionicsBleManager: CBCentralManagerDelegate {
                     if ch.uuid == Self.uuidNotifyFF31 { self.notifyChar = ch }
                     else if ch.uuid == Self.uuidWriteFF32 { self.writeChar = ch }
                 }
-                if let n = self.notifyChar, n.isNotifying, self.writeChar != nil {
+                if let n = self.notifyChar, n.isNotifying, let wc = self.writeChar {
                     self.connectionState = .streaming
                     self.streamingEnteredDate = Date()
+                    self.watchdogPollAttemptedForStall = false
                     self.log("Resumed already-notifying FF31 peripheral in background")
+                    if let s = self.targetSensor {
+                        if s.variant.prefersChineseProtocol {
+                            writePacket(
+                                SibionicsProtocol.buildChineseDataRequest(lastIndex: cursorIndex, macAddress: resolvedMacBytes(for: s)),
+                                to: peripheral,
+                                char: wc,
+                                label: "RESUME_CN(\(cursorIndex))"
+                            )
+                        } else {
+                            dataRequestFallbackAttempts = 0
+                            lastDataRequestIndexSent = cursorIndex
+                            writePacket(
+                                SibionicsProtocol.buildDataRequestPacket(lastIndex: cursorIndex),
+                                to: peripheral,
+                                char: wc,
+                                label: "RESUME_REQ(\(cursorIndex))"
+                            )
+                        }
+                    }
                     return
                 }
             }
@@ -635,10 +707,8 @@ extension SibionicsBleManager: CBCentralManagerDelegate {
     }
 
     nonisolated public func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        let rawState = central.state.rawValue
-        Task { @MainActor [weak self] in
-            guard let self, let state = CBManagerState(rawValue: rawState) else { return }
-            switch state {
+        MainActor.assumeIsolated {
+            switch central.state {
             case .poweredOn:
                 if let active = self.activePeripheral {
                     self.resumeRestoredPeripheral(active)
@@ -663,25 +733,22 @@ extension SibionicsBleManager: CBCentralManagerDelegate {
         advertisementData: [String: Any],
         rssi RSSI: NSNumber
     ) {
-        let advName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name ?? ""
-        let serviceUUIDs = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? []
-        let hasFF30 = serviceUUIDs.contains(Self.uuidServiceFF30)
-        let looksLikeSibionics = hasFF30 ||
-            SibionicsSensitivity.isSibionics2TransmitterName(advName) ||
-            advName.uppercased().contains("SIBIO") ||
-            advName.uppercased().hasPrefix("LT")
+        MainActor.assumeIsolated {
+            let advName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name ?? ""
+            let serviceUUIDs = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? []
+            let hasFF30 = serviceUUIDs.contains(Self.uuidServiceFF30)
+            let looksLikeSibionics = hasFF30 ||
+                SibionicsSensitivity.isSibionics2TransmitterName(advName) ||
+                advName.uppercased().contains("SIBIO") ||
+                advName.uppercased().hasPrefix("LT")
 
-        guard looksLikeSibionics else { return }
+            guard looksLikeSibionics else { return }
 
-        let peripheralId = peripheral.identifier
-        let rssiValue = RSSI.intValue
-        let mfgData = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
-        let candMac = Self.extractCandidateMac(fromManufacturerData: mfgData)
-        let periphBox = UncheckedSendableBox(peripheral)
+            let peripheralId = peripheral.identifier
+            let rssiValue = RSSI.intValue
+            let mfgData = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
+            let candMac = Self.extractCandidateMac(fromManufacturerData: mfgData)
 
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let resolvedPeripheral = periphBox.value
             if let idx = self.discoveredDevices.firstIndex(where: { $0.id == peripheralId }) {
                 self.discoveredDevices[idx] = DiscoveredBleDevice(id: peripheralId, name: advName.isEmpty ? "Sibionics" : advName, rssi: rssiValue, candidateMac: candMac)
             } else {
@@ -697,22 +764,19 @@ extension SibionicsBleManager: CBCentralManagerDelegate {
                 if matched {
                     self.candidateMacFromAdv = candMac
                     self.onPeripheralBound?(peripheralId, advName, candMac)
-                    self.attachAndConnect(resolvedPeripheral)
+                    self.attachAndConnect(peripheral)
                 }
             }
         }
     }
 
     nonisolated public func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        let peripheralId = peripheral.identifier
-        let periphIdStr = peripheral.name ?? peripheral.identifier.uuidString
-        let periphBox = UncheckedSendableBox(peripheral)
-        Task { @MainActor [weak self] in
-            guard let self, self.activePeripheral?.identifier == peripheralId else { return }
+        MainActor.assumeIsolated {
+            guard self.activePeripheral?.identifier == peripheral.identifier else { return }
             self.lastActivityDate = Date()
             self.holdBackgroundExecutionBurst()
-            self.log("Connected to \(periphIdStr)")
-            periphBox.value.discoverServices([
+            self.log("Connected to \(peripheral.name ?? peripheral.identifier.uuidString)")
+            peripheral.discoverServices([
                 Self.uuidServiceFF30,
                 Self.uuidServiceBattery,
                 Self.uuidServiceDeviceInfo
@@ -721,15 +785,12 @@ extension SibionicsBleManager: CBCentralManagerDelegate {
     }
 
     nonisolated public func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
-        let peripheralId = peripheral.identifier
-        let errText = error?.localizedDescription ?? "unknown"
-        let periphBox = UncheckedSendableBox(peripheral)
-        Task { @MainActor [weak self] in
-            guard let self, self.activePeripheral?.identifier == peripheralId else { return }
+        MainActor.assumeIsolated {
+            guard self.activePeripheral?.identifier == peripheral.identifier else { return }
             self.lastActivityDate = Date()
-            self.log("Failed to connect: \(errText)")
+            self.log("Failed to connect: \(error?.localizedDescription ?? "unknown")")
             if self.targetSensor != nil {
-                self.central.connect(periphBox.value, options: [
+                self.central.connect(peripheral, options: [
                     CBConnectPeripheralOptionNotifyOnDisconnectionKey: true,
                     CBConnectPeripheralOptionNotifyOnNotificationKey: true
                 ])
@@ -740,14 +801,11 @@ extension SibionicsBleManager: CBCentralManagerDelegate {
     }
 
     nonisolated public func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        let peripheralId = peripheral.identifier
-        let errText = error?.localizedDescription ?? "clean"
-        let periphBox = UncheckedSendableBox(peripheral)
-        Task { @MainActor [weak self] in
-            guard let self, self.activePeripheral?.identifier == peripheralId else { return }
+        MainActor.assumeIsolated {
+            guard self.activePeripheral?.identifier == peripheral.identifier else { return }
             self.lastActivityDate = Date()
             self.holdBackgroundExecutionBurst()
-            self.log("Disconnected: \(errText)")
+            self.log("Disconnected: \(error?.localizedDescription ?? "clean")")
             self.notifyChar = nil
             self.writeChar = nil
             self.batteryChar = nil
@@ -761,7 +819,7 @@ extension SibionicsBleManager: CBCentralManagerDelegate {
             self.chinesePollTimer?.invalidate()
             if let s = self.targetSensor {
                 self.connectionState = .connecting(s.displayName)
-                self.central.connect(periphBox.value, options: [
+                self.central.connect(peripheral, options: [
                     CBConnectPeripheralOptionNotifyOnDisconnectionKey: true,
                     CBConnectPeripheralOptionNotifyOnNotificationKey: true
                 ])
@@ -775,49 +833,40 @@ extension SibionicsBleManager: CBCentralManagerDelegate {
 
 extension SibionicsBleManager: CBPeripheralDelegate {
     nonisolated public func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        let peripheralId = peripheral.identifier
-        let periphBox = UncheckedSendableBox(peripheral)
-        Task { @MainActor [weak self] in
-            guard let self, self.activePeripheral?.identifier == peripheralId else { return }
-            let p = periphBox.value
-            guard let services = p.services else { return }
+        MainActor.assumeIsolated {
+            guard self.activePeripheral?.identifier == peripheral.identifier,
+                  let services = peripheral.services else { return }
             for svc in services {
                 if svc.uuid == Self.uuidServiceFF30 {
-                    p.discoverCharacteristics([
+                    peripheral.discoverCharacteristics([
                         Self.uuidNotifyFF31,
                         Self.uuidWriteFF32
                     ], for: svc)
                 } else if svc.uuid == Self.uuidServiceBattery {
-                    p.discoverCharacteristics([Self.uuidBatteryLevel], for: svc)
+                    peripheral.discoverCharacteristics([Self.uuidBatteryLevel], for: svc)
                 } else if svc.uuid == Self.uuidServiceDeviceInfo {
-                    p.discoverCharacteristics([Self.uuidSystemId], for: svc)
+                    peripheral.discoverCharacteristics([Self.uuidSystemId], for: svc)
                 }
             }
         }
     }
 
     nonisolated public func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-        let peripheralId = peripheral.identifier
-        let serviceUuid = service.uuid.uuidString
-        let periphBox = UncheckedSendableBox(peripheral)
-        Task { @MainActor [weak self] in
-            guard let self, self.activePeripheral?.identifier == peripheralId else { return }
-            let p = periphBox.value
-            let targetServiceUuid = CBUUID(string: serviceUuid)
-            guard let svc = p.services?.first(where: { $0.uuid == targetServiceUuid }),
-                  let chars = svc.characteristics else { return }
+        MainActor.assumeIsolated {
+            guard self.activePeripheral?.identifier == peripheral.identifier,
+                  let chars = service.characteristics else { return }
             for ch in chars {
                 if ch.uuid == Self.uuidNotifyFF31 {
                     self.notifyChar = ch
-                    p.setNotifyValue(true, for: ch)
+                    peripheral.setNotifyValue(true, for: ch)
                 } else if ch.uuid == Self.uuidWriteFF32 {
                     self.writeChar = ch
                 } else if ch.uuid == Self.uuidBatteryLevel {
                     self.batteryChar = ch
-                    p.readValue(for: ch)
+                    peripheral.readValue(for: ch)
                 } else if ch.uuid == Self.uuidSystemId {
                     self.systemIdChar = ch
-                    p.readValue(for: ch)
+                    peripheral.readValue(for: ch)
                 }
             }
             if let n = self.notifyChar, n.isNotifying, self.writeChar != nil {
@@ -827,16 +876,12 @@ extension SibionicsBleManager: CBPeripheralDelegate {
     }
 
     nonisolated public func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
-        let peripheralId = peripheral.identifier
-        let charUuid = characteristic.uuid.uuidString
-        let notifying = characteristic.isNotifying
-        let errText = error?.localizedDescription
-        Task { @MainActor [weak self] in
-            guard let self, self.activePeripheral?.identifier == peripheralId else { return }
-            if let errText {
-                self.log("Notification state error (\(charUuid)): \(errText)")
+        MainActor.assumeIsolated {
+            guard self.activePeripheral?.identifier == peripheral.identifier else { return }
+            if let error {
+                self.log("Notification state error (\(characteristic.uuid.uuidString)): \(error.localizedDescription)")
             }
-            if CBUUID(string: charUuid) == Self.uuidNotifyFF31 && notifying {
+            if characteristic.uuid == Self.uuidNotifyFF31 && characteristic.isNotifying {
                 self.log("FF31 notify enabled")
                 if self.writeChar != nil {
                     self.beginAuthenticationOrChinesePoll()
@@ -846,17 +891,14 @@ extension SibionicsBleManager: CBPeripheralDelegate {
     }
 
     nonisolated public func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-        guard let value = characteristic.value else { return }
-        let peripheralId = peripheral.identifier
-        let charUuid = characteristic.uuid.uuidString
-        Task { @MainActor [weak self] in
-            guard let self, self.activePeripheral?.identifier == peripheralId else { return }
-            let targetUuid = CBUUID(string: charUuid)
-            if targetUuid == Self.uuidNotifyFF31 {
+        MainActor.assumeIsolated {
+            guard self.activePeripheral?.identifier == peripheral.identifier,
+                  let value = characteristic.value else { return }
+            if characteristic.uuid == Self.uuidNotifyFF31 {
                 self.handleNotification(value)
-            } else if targetUuid == Self.uuidBatteryLevel {
+            } else if characteristic.uuid == Self.uuidBatteryLevel {
                 self.handleBatteryValue(value)
-            } else if targetUuid == Self.uuidSystemId, value.count >= 6 {
+            } else if characteristic.uuid == Self.uuidSystemId, value.count >= 6 {
                 let b = Array(value)
                 let macStr: String
                 if b.count == 8 && b[3] == 0xFF && b[4] == 0xFE {

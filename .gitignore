@@ -11,11 +11,14 @@ Payload/
 *.ipa
 *.zip
 
-# Personal user backups & exports
+# Personal user backups, exports & screenshots in repo root
 *_Backup.json
 GumimiCGM_Backup.json
 GumimiCGM_Readings*.csv
 GumimiCGM_Report*.pdf
+/*.jpg
+/*.jpeg
+/*.png
 
 # Local Windows verifier binaries & upstream raw clone
 tools/ParityVerifier/*.exe

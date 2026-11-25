@@ -104,7 +104,7 @@ public final class CalendarBridgeService: ObservableObject {
         event.title = title
         event.location = forecast30.map { "30м: \(unit.format(mgdl: $0.valueMgdl)) \(unit.labelRu)" } ?? unit.labelRu
         event.startDate = now
-        event.endDate = now.addingTimeInterval(20 * 60)
+        event.endDate = now.addingTimeInterval(30 * 60)
         event.notes = notesLines.joined(separator: "\n")
 
         do {

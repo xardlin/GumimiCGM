@@ -148,6 +148,12 @@ public final class LocalHttpStatusServer: ObservableObject {
         }
     }
 
+    public func pauseForSuspension() {
+        listener?.cancel()
+        listener = nil
+        isListening = false
+    }
+
     public func stop() {
         shouldBeRunning = false
         listener?.cancel()

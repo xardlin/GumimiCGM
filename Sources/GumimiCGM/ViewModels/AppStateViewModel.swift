@@ -256,6 +256,9 @@ public final class AppStateViewModel: ObservableObject {
 
         wireBleCallbacks()
         wireNotificationActions()
+        alarmManager.onDiagnosticLog = { [weak self] msg in
+            self?.bleManager.appendExternalLog(msg)
+        }
         alarmManager.requestPermissions()
         alarmManager.scheduleSideloadExpiryReminders(signedAtDate: Date(timeIntervalSince1970: Double(sideloadSignedAtMs) / 1000.0))
 
@@ -1381,7 +1384,17 @@ public final class AppStateViewModel: ObservableObject {
         )
     }
 
+    public func handleAppDidEnterBackground() {
+        alarmManager.ensureKeepAliveRunning()
+        bleManager.appendExternalLog("Scene -> background (keepAlivePlaying=\(alarmManager.isKeepAlivePlaying))")
+        store.checkpointForBackground()
+        if !backgroundKeepAliveEnabled || !alarmManager.isKeepAlivePlaying {
+            localApi.pauseForSuspension()
+        }
+    }
+
     public func handleAppDidBecomeActive() {
+        bleManager.appendExternalLog("Scene -> active")
         if localApiEnabled { localApi.ensureListening() }
         reloadChartWindow()
         refreshTick()

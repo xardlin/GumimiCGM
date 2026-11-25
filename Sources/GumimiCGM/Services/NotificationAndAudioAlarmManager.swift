@@ -5,7 +5,7 @@ import AVFoundation
 import SibionicsKit
 
 @MainActor
-public final class NotificationAndAudioAlarmManager: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
+public final class NotificationAndAudioAlarmManager: NSObject, ObservableObject, UNUserNotificationCenterDelegate, AVAudioPlayerDelegate {
     private static let signalLossIdentifier = "gumimi.alarm.signal_loss"
     private static let signalRestoredIdentifier = "gumimi.alarm.signal_restored"
     private static let sideloadDay5Identifier = "gumimi.sideload.day5"
@@ -16,10 +16,14 @@ public final class NotificationAndAudioAlarmManager: NSObject, ObservableObject,
     public static let actionCarbs15gId = "ACTION_CARBS_15G"
 
     @Published public private(set) var keepAliveStatusRu: String = "Выключено"
+    @Published public private(set) var isKeepAlivePlaying: Bool = false
+
+    public var onDiagnosticLog: (@MainActor (String) -> Void)?
 
     private var audioPlayer: AVAudioPlayer?
     private var keepAlivePlayer: AVAudioPlayer?
     private var keepAliveEnabled = false
+    private var keepAliveHealthTimer: DispatchSourceTimer?
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
     private var mediaResetObserver: NSObjectProtocol?
@@ -56,11 +60,23 @@ public final class NotificationAndAudioAlarmManager: NSObject, ObservableObject,
             queue: .main
         ) { [weak self] note in
             let rawType = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) ?? 0
+            if rawType == AVAudioSession.InterruptionType.began.rawValue {
+                Task { @MainActor [weak self] in
+                    guard let self, self.keepAliveEnabled else { return }
+                    self.isKeepAlivePlaying = false
+                    self.onDiagnosticLog?("AVAudioSession interruption began")
+                }
+                return
+            }
             guard rawType == AVAudioSession.InterruptionType.ended.rawValue else { return }
             Task { @MainActor [weak self] in
-                self?.ensureKeepAliveRunning()
+                guard let self, self.keepAliveEnabled else { return }
+                self.onDiagnosticLog?("AVAudioSession interruption ended -> resuming keep-alive")
+                self.ensureKeepAliveRunning()
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
-                self?.ensureKeepAliveRunning()
+                self.ensureKeepAliveRunning()
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                self.ensureKeepAliveRunning()
             }
         }
 
@@ -70,7 +86,14 @@ public final class NotificationAndAudioAlarmManager: NSObject, ObservableObject,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.ensureKeepAliveRunning()
+                guard let self, self.keepAliveEnabled else { return }
+                let wasPlaying = self.keepAlivePlayer?.isPlaying == true
+                self.ensureKeepAliveRunning()
+                if !wasPlaying {
+                    self.onDiagnosticLog?("AVAudioSession route change -> keep-alive restarted")
+                }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                self.ensureKeepAliveRunning()
             }
         }
 
@@ -80,8 +103,13 @@ public final class NotificationAndAudioAlarmManager: NSObject, ObservableObject,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.keepAlivePlayer = nil
-                self?.ensureKeepAliveRunning()
+                guard let self else { return }
+                self.keepAlivePlayer = nil
+                self.isKeepAlivePlaying = false
+                if self.keepAliveEnabled {
+                    self.onDiagnosticLog?("AVAudioSession mediaServicesWereReset -> rebuilding keep-alive")
+                    self.ensureKeepAliveRunning()
+                }
             }
         }
     }
@@ -136,29 +164,76 @@ public final class NotificationAndAudioAlarmManager: NSObject, ObservableObject,
     public func stopAudio() {
         audioPlayer?.stop()
         audioPlayer = nil
+        if keepAliveEnabled {
+            do {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try session.setActive(true)
+            } catch {}
+            ensureKeepAliveRunning()
+        }
     }
 
     public func setBackgroundKeepAlive(enabled: Bool) {
         keepAliveEnabled = enabled
         if enabled {
             startKeepAliveIfNeeded()
+            startKeepAliveHealthTimer()
         } else {
+            stopKeepAliveHealthTimer()
             keepAlivePlayer?.stop()
             keepAlivePlayer = nil
+            isKeepAlivePlaying = false
             keepAliveStatusRu = "Выключено"
         }
     }
 
     public func ensureKeepAliveRunning() {
-        guard keepAliveEnabled else { return }
+        guard keepAliveEnabled else {
+            isKeepAlivePlaying = false
+            return
+        }
+        startKeepAliveHealthTimer()
         if keepAlivePlayer?.isPlaying != true {
             startKeepAliveIfNeeded()
+        } else {
+            isKeepAlivePlaying = true
+            keepAliveStatusRu = "Активен (фон 24/7)"
         }
     }
 
+    private func startKeepAliveHealthTimer() {
+        guard keepAliveHealthTimer == nil, keepAliveEnabled else { return }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 5.0, repeating: 5.0, leeway: .milliseconds(500))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            MainActor.assumeIsolated {
+                guard self.keepAliveEnabled else { return }
+                if self.keepAlivePlayer?.isPlaying != true {
+                    self.startKeepAliveIfNeeded()
+                    self.onDiagnosticLog?("KeepAlive audio restarted by 5s health check")
+                } else {
+                    self.isKeepAlivePlaying = true
+                }
+            }
+        }
+        keepAliveHealthTimer = timer
+        timer.resume()
+    }
+
+    private func stopKeepAliveHealthTimer() {
+        keepAliveHealthTimer?.cancel()
+        keepAliveHealthTimer = nil
+    }
+
     private func startKeepAliveIfNeeded() {
-        guard keepAliveEnabled else { return }
+        guard keepAliveEnabled else {
+            isKeepAlivePlaying = false
+            return
+        }
         if keepAlivePlayer?.isPlaying == true {
+            isKeepAlivePlaying = true
             keepAliveStatusRu = "Активен (фон 24/7)"
             return
         }
@@ -166,14 +241,22 @@ public final class NotificationAndAudioAlarmManager: NSObject, ObservableObject,
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try session.setActive(true)
-            let player = try AVAudioPlayer(data: Self.makeSilentWavData(), fileTypeHint: AVFileType.wav.rawValue)
-            player.numberOfLoops = -1
-            player.volume = 0.01
-            player.prepareToPlay()
+            let player: AVAudioPlayer
+            if let existing = keepAlivePlayer {
+                player = existing
+                player.currentTime = 0
+            } else {
+                player = try AVAudioPlayer(data: Self.makeSilentWavData(), fileTypeHint: AVFileType.wav.rawValue)
+                player.numberOfLoops = -1
+                player.volume = 1.0
+                player.prepareToPlay()
+                keepAlivePlayer = player
+            }
             let started = player.play()
-            keepAlivePlayer = player
-            keepAliveStatusRu = started ? "Активен (фон 24/7)" : "Не удалось запустить аудио-поток"
+            isKeepAlivePlaying = started && player.isPlaying
+            keepAliveStatusRu = isKeepAlivePlaying ? "Активен (фон 24/7)" : "Не удалось запустить аудио-поток"
         } catch {
+            isKeepAlivePlaying = false
             keepAliveStatusRu = "Ошибка аудио-сессии: \(error.localizedDescription)"
         }
     }
@@ -182,7 +265,7 @@ public final class NotificationAndAudioAlarmManager: NSObject, ObservableObject,
         let sampleRate: UInt32 = 8000
         let channels: UInt16 = 1
         let bitsPerSample: UInt16 = 16
-        let numSamples: UInt32 = sampleRate // 1 second of -90 dBFS inaudible dither
+        let numSamples: UInt32 = sampleRate // 1 second of -84 dBFS inaudible dither
         let byteRate = sampleRate * UInt32(channels) * UInt32(bitsPerSample / 8)
         let blockAlign = channels * (bitsPerSample / 8)
         let dataSize = numSamples * UInt32(blockAlign)
@@ -201,12 +284,12 @@ public final class NotificationAndAudioAlarmManager: NSObject, ObservableObject,
         appendLE(&d, bitsPerSample)
         d.append(contentsOf: "data".utf8)
         appendLE(&d, dataSize)
-        // Minimal 1-LSB alternating sample (~ -90 dBFS, completely inaudible, prevents iOS zero-energy audio suspension)
+        // Continuous ±2 LSB alternating dither (~ -84 dBFS, completely inaudible below hardware DAC noise floor)
         var pcm = Data(count: Int(dataSize))
         pcm.withUnsafeMutableBytes { raw in
             let samples = raw.bindMemory(to: Int16.self)
-            for i in stride(from: 0, to: samples.count, by: 64) {
-                samples[i] = (i % 128 == 0) ? 1 : -1
+            for i in stride(from: 0, to: samples.count, by: 4) {
+                samples[i] = (i % 8 == 0) ? 2 : -2
             }
         }
         d.append(pcm)
@@ -270,6 +353,7 @@ public final class NotificationAndAudioAlarmManager: NSObject, ObservableObject,
             try session.setCategory(.playback, options: [.mixWithOthers, .duckOthers])
             try session.setActive(true)
             let player = try AVAudioPlayer(contentsOf: url)
+            player.delegate = self
             player.numberOfLoops = loops
             player.volume = 1.0
             player.prepareToPlay()
@@ -277,6 +361,22 @@ public final class NotificationAndAudioAlarmManager: NSObject, ObservableObject,
             audioPlayer = player
         } catch {
             // Audio fallback handled by UNNotificationSound
+        }
+    }
+
+    nonisolated public func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        MainActor.assumeIsolated {
+            if self.audioPlayer === player {
+                self.audioPlayer = nil
+            }
+            if self.keepAliveEnabled {
+                do {
+                    let session = AVAudioSession.sharedInstance()
+                    try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                    try session.setActive(true)
+                } catch {}
+                self.ensureKeepAliveRunning()
+            }
         }
     }
 

@@ -48,12 +48,38 @@ public final class SQLiteStore {
             targetURL = docs.appendingPathComponent("gumimi_cgm.sqlite")
         }
         try? FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        #if os(iOS)
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            ofItemAtPath: targetURL.deletingLastPathComponent().path
+        )
+        let openFlags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_FILEPROTECTION_COMPLETEUNTILFIRSTUSERAUTHENTICATION
+        #else
+        let openFlags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+        #endif
         queue.sync {
-            if sqlite3_open_v2(targetURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK {
+            if sqlite3_open_v2(targetURL.path, &db, openFlags, nil) == SQLITE_OK {
                 exec("PRAGMA journal_mode=WAL;")
                 exec("PRAGMA synchronous=NORMAL;")
                 createSchema()
             }
+        }
+        #if os(iOS)
+        for suffix in ["", "-wal", "-shm"] {
+            let filePath = targetURL.path + suffix
+            if FileManager.default.fileExists(atPath: filePath) {
+                try? FileManager.default.setAttributes(
+                    [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                    ofItemAtPath: filePath
+                )
+            }
+        }
+        #endif
+    }
+
+    public func checkpointForBackground() {
+        queue.sync {
+            exec("PRAGMA wal_checkpoint(PASSIVE);")
         }
     }
 

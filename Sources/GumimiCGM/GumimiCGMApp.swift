@@ -10,7 +10,13 @@ final class GumimiAppDelegate: NSObject, UIApplicationDelegate {
     ) -> Bool {
         // Eagerly instantiate AppStateViewModel + CBCentralManager so iOS CoreBluetooth
         // background relaunches (willRestoreState) work even before any SwiftUI scene mounts.
+        let btIds = launchOptions?[.bluetoothCentrals] as? [String]
         let state = AppStateViewModel.shared
+        state.bleManager.appendExternalLog(
+            btIds != nil
+                ? "App relaunched in background by CoreBluetooth: \(btIds!.joined(separator: ","))"
+                : "App launched normally"
+        )
         state.alarmManager.ensureKeepAliveRunning()
         return true
     }
@@ -35,7 +41,7 @@ struct GumimiCGMApp: App {
                     case .active:
                         appState.handleAppDidBecomeActive()
                     case .background:
-                        appState.alarmManager.ensureKeepAliveRunning()
+                        appState.handleAppDidEnterBackground()
                     default:
                         break
                     }
