@@ -211,12 +211,17 @@ public final class AppStateViewModel: ObservableObject {
         #endif
     }
 
-    public var shouldRunAudioKeepAlive: Bool {
-        guard backgroundKeepAliveEnabled && !isDemoMode else { return false }
+    public var isMonitoringActive: Bool {
+        guard !isDemoMode else { return false }
         if nightscoutFollowerEnabled && !nightscoutURL.trimmingCharacters(in: .whitespaces).isEmpty {
             return true
         }
         return activeSensor != nil && !isBleManuallyPaused
+    }
+
+    public var shouldRunAudioKeepAlive: Bool {
+        guard backgroundKeepAliveEnabled && isMonitoringActive else { return false }
+        return true
     }
 
     public init() {
@@ -641,7 +646,16 @@ public final class AppStateViewModel: ObservableObject {
 
         let calAnchors = activeCalibrationAnchors
         var processed: [GlucoseReading] = []
-        var prevReading = latestReading
+        let firstSampleTs = freshSamples.first.map { $0.eventTimeMs > 0 ? $0.eventTimeMs : nowMs } ?? nowMs
+        var recentRateWindow: [(timestampMs: Int64, glucoseMgdl: Double)] = store
+            .fetchReadings(fromMs: firstSampleTs - 16 * 60_000, toMs: firstSampleTs)
+            .filter { $0.sensorId == sensor.sensorId && $0.sessionEpoch == sensor.sessionEpoch }
+            .suffix(15)
+            .map { ($0.timestampMs, $0.glucoseMgdl) }
+        if recentRateWindow.isEmpty, let prev = latestReading,
+           prev.sensorId == sensor.sensorId && prev.sessionEpoch == sensor.sessionEpoch {
+            recentRateWindow.append((prev.timestampMs, prev.glucoseMgdl))
+        }
         let hadOutOfOrderBackfill = lastProcessedEpochIndex >= 0
             && (freshSamples.first.map { $0.index <= lastProcessedEpochIndex } ?? false)
         let hasLiveSample = freshSamples.contains(where: \.isLive)
@@ -695,14 +709,15 @@ public final class AppStateViewModel: ObservableObject {
             }
 
             let mgdl = (outputMmol * GlucoseUnit.mgdlPerMmol * 10.0).rounded() / 10.0
-            let rate: Double
-            if let prev = prevReading, sampleTs > prev.timestampMs {
-                let dtMin = max(1.0, Double(sampleTs - prev.timestampMs) / 60_000.0)
-                rate = (mgdl - prev.glucoseMgdl) / dtMin
-            } else {
-                rate = 0.0
-            }
-            let trend = sample.trend == .notDetermined ? TrendArrow.fromRate(mgdlPerMin: rate) : sample.trend
+            let hasPriorWindow = recentRateWindow.contains { $0.timestampMs < sampleTs && (sampleTs - $0.timestampMs) <= 15 * 60_000 }
+            let rate = TrendArrow.smoothedRateMgdlPerMin(
+                currentMgdl: mgdl,
+                currentTimestampMs: sampleTs,
+                recentPoints: recentRateWindow
+            )
+            let trend = hasPriorWindow
+                ? TrendArrow.fromRate(mgdlPerMin: rate)
+                : (sample.trend == .notDetermined ? .notDetermined : sample.trend)
 
             let rec = GlucoseReading(
                 sensorId: sensor.sensorId,
@@ -719,8 +734,9 @@ public final class AppStateViewModel: ObservableObject {
                 rateMgdlPerMin: rate,
                 isBackfill: !sample.isLive
             )
-            if prevReading == nil || rec.timestampMs >= (prevReading?.timestampMs ?? 0) {
-                prevReading = rec
+            recentRateWindow.append((sampleTs, mgdl))
+            if recentRateWindow.count > 16 {
+                recentRateWindow.removeFirst(recentRateWindow.count - 16)
             }
             processed.append(rec)
             lastProcessedEpochIndex = max(lastProcessedEpochIndex, sample.index)
@@ -1712,6 +1728,7 @@ public final class AppStateViewModel: ObservableObject {
     }
 
     public func handleAppDidBecomeActive() {
+        alarmManager.clearAppTerminatedAlert()
         bleManager.appendExternalLog("Scene -> active")
         startUiRefreshTimerIfNeeded()
         if localApiEnabled { localApi.ensureListening() }

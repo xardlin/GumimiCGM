@@ -525,5 +525,36 @@ final class SibionicsKitTests: XCTestCase {
         eval2.restoreSnoozes(exported, nowMs: nowMs + 60_000)
         XCTAssertTrue(eval2.isSnoozed(.high, nowMs: nowMs + 60_000))
         XCTAssertFalse(eval2.isSnoozed(.high, nowMs: nowMs + 31 * 60_000))
+
+        // Smoothed 5-min OLS trend rate must suppress 1-minute 0.2 mmol/L jitter from flipping to ↑↑ / ↓↓
+        let m: Int64 = 60_000
+        let jitterPts: [(timestampMs: Int64, glucoseMgdl: Double)] = [
+            (nowMs - 5 * m, 9.5 * 18.0),
+            (nowMs - 4 * m, 9.5 * 18.0),
+            (nowMs - 3 * m, 9.5 * 18.0),
+            (nowMs - 2 * m, 9.3 * 18.0),
+            (nowMs - 1 * m, 8.9 * 18.0),
+        ]
+        let bounceRate = TrendArrow.smoothedRateMgdlPerMin(
+            currentMgdl: 9.1 * 18.0,
+            currentTimestampMs: nowMs,
+            recentPoints: jitterPts
+        )
+        XCTAssertLessThan(bounceRate, 0.0)
+        XCTAssertNotEqual(TrendArrow.fromRate(mgdlPerMin: bounceRate), .risingRapidly)
+
+        // Genuine rapid drop (~0.6 mmol/L per min) must still report ↓↓ immediately
+        let dropPts: [(timestampMs: Int64, glucoseMgdl: Double)] = [
+            (nowMs - 4 * m, 12.0 * 18.0),
+            (nowMs - 3 * m, 11.4 * 18.0),
+            (nowMs - 2 * m, 10.8 * 18.0),
+            (nowMs - 1 * m, 10.2 * 18.0),
+        ]
+        let dropRate = TrendArrow.smoothedRateMgdlPerMin(
+            currentMgdl: 9.6 * 18.0,
+            currentTimestampMs: nowMs,
+            recentPoints: dropPts
+        )
+        XCTAssertEqual(TrendArrow.fromRate(mgdlPerMin: dropRate), .fallingRapidly)
     }
 }

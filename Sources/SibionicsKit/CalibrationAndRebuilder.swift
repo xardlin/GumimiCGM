@@ -333,10 +333,12 @@ public enum SibionicsSampleRebuilder {
             }
 
             let mgdl = (min(max(baseMmol, 1.0), 40.0) * GlucoseUnit.mgdlPerMmol * 10.0).rounded() / 10.0
-            let rate = rebuilt.last.map { last in
-                let dtMin = max(1.0, Double(src.timestampMs - last.timestampMs) / 60_000.0)
-                return (mgdl - last.glucoseMgdl) / dtMin
-            } ?? 0.0
+            let recentTail = rebuilt.suffix(16).map { (timestampMs: $0.timestampMs, glucoseMgdl: $0.glucoseMgdl) }
+            let rate = TrendArrow.smoothedRateMgdlPerMin(
+                currentMgdl: mgdl,
+                currentTimestampMs: src.timestampMs,
+                recentPoints: recentTail
+            )
 
             rebuilt.append(
                 GlucoseReading(
@@ -360,8 +362,13 @@ public enum SibionicsSampleRebuilder {
         if algorithmMode != .stockExact && !shifts.isEmpty {
             CalibrationMath.blendReferenceShiftsBackward(&rebuilt, shifts: shifts)
             for i in 1..<rebuilt.count {
-                let dtMin = max(1.0, Double(rebuilt[i].timestampMs - rebuilt[i - 1].timestampMs) / 60_000.0)
-                let r = (rebuilt[i].glucoseMgdl - rebuilt[i - 1].glucoseMgdl) / dtMin
+                let startIdx = max(0, i - 16)
+                let recentTail = rebuilt[startIdx..<i].map { (timestampMs: $0.timestampMs, glucoseMgdl: $0.glucoseMgdl) }
+                let r = TrendArrow.smoothedRateMgdlPerMin(
+                    currentMgdl: rebuilt[i].glucoseMgdl,
+                    currentTimestampMs: rebuilt[i].timestampMs,
+                    recentPoints: recentTail
+                )
                 rebuilt[i].rateMgdlPerMin = r
                 rebuilt[i].trend = TrendArrow.fromRate(mgdlPerMin: r)
             }

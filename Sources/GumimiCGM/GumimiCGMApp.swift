@@ -22,6 +22,7 @@ final class GumimiAppDelegate: NSObject, UIApplicationDelegate {
         let btIds = launchOptions?[.bluetoothCentrals] as? [String]
         let state = AppStateViewModel.shared
         let stateStr = Self.appStateLabel(application.applicationState)
+        state.alarmManager.clearAppTerminatedAlert()
         state.bleManager.appendExternalLog(
             btIds != nil
                 ? "App relaunched in background by CoreBluetooth [\(stateStr)]: \(btIds!.joined(separator: ","))"
@@ -33,10 +34,24 @@ final class GumimiAppDelegate: NSObject, UIApplicationDelegate {
         return true
     }
 
+    func application(_ application: UIApplication, didDiscardSceneSessions sceneSessions: Set<UISceneSession>) {
+        AppStateViewModel.shared.bleManager.appendExternalLog(
+            "Scene session(s) discarded [\(Self.appStateLabel(application.applicationState))] count=\(sceneSessions.count)"
+        )
+    }
+
     func applicationWillTerminate(_ application: UIApplication) {
         let state = AppStateViewModel.shared
         state.bleManager.appendExternalLog("App will terminate [\(Self.appStateLabel(application.applicationState))]")
-        state.store.checkpointForBackground()
+        if state.isMonitoringActive && state.alarmSettings.signalLossEnabled {
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let quiet = state.quietWindow.isActive(nowMs: nowMs) || state.snoozeRemainingSeconds > 0
+            state.alarmManager.scheduleAppTerminatedAlertSync(silent: quiet) {
+                state.store.checkpointForBackground()
+            }
+        } else {
+            state.store.checkpointForBackground()
+        }
     }
 
     func applicationDidReceiveMemoryWarning(_ application: UIApplication) {

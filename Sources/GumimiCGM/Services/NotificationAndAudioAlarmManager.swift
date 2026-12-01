@@ -8,6 +8,7 @@ import SibionicsKit
 public final class NotificationAndAudioAlarmManager: NSObject, ObservableObject, UNUserNotificationCenterDelegate, AVAudioPlayerDelegate {
     private static let signalLossIdentifier = "gumimi.alarm.signal_loss"
     private static let signalRestoredIdentifier = "gumimi.alarm.signal_restored"
+    private static let appTerminatedIdentifier = "gumimi.alarm.app_terminated"
     private static let sideloadDay5Identifier = "gumimi.sideload.day5"
     private static let sideloadDay6Identifier = "gumimi.sideload.day6"
 
@@ -341,6 +342,40 @@ public final class NotificationAndAudioAlarmManager: NSObject, ObservableObject,
         center.add(req)
     }
 
+    /// Schedules an immediate local notification when the app is terminated while monitoring is active,
+    /// mirroring Dexcom/Libre/xDrip4iOS so the user notices right away instead of discovering a 2-hour gap.
+    /// Runs optional `onInFlight` work (e.g. SQLite WAL checkpoint) while the XPC request is in flight.
+    public func scheduleAppTerminatedAlertSync(silent: Bool = false, onInFlight: (() -> Void)? = nil) {
+        let content = UNMutableNotificationContent()
+        content.title = "Мониторинг GumimiCGM остановлен"
+        content.body = "Приложение GumimiCGM было закрыто. Откройте его, чтобы продолжить получать сахар с датчика и обновлять экран блокировки."
+        content.sound = silent ? nil : UNNotificationSound(named: UNNotificationSoundName(rawValue: AlarmKind.signalLoss.soundFileName))
+        if #available(iOS 15.0, *) {
+            content.interruptionLevel = silent ? .active : .timeSensitive
+        }
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 2.0, repeats: false)
+        let req = UNNotificationRequest(identifier: Self.appTerminatedIdentifier, content: content, trigger: trigger)
+        Self.enqueueNotificationSync(req, onInFlight: onInFlight)
+    }
+
+    nonisolated private static func enqueueNotificationSync(
+        _ request: UNNotificationRequest,
+        onInFlight: (() -> Void)?
+    ) {
+        let sema = DispatchSemaphore(value: 0)
+        UNUserNotificationCenter.current().add(request) { @Sendable _ in
+            sema.signal()
+        }
+        onInFlight?()
+        _ = sema.wait(timeout: .now() + 0.35)
+    }
+
+    public func clearAppTerminatedAlert() {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [Self.appTerminatedIdentifier])
+        center.removeDeliveredNotifications(withIdentifiers: [Self.appTerminatedIdentifier])
+    }
+
     public func scheduleSideloadExpiryReminders(signedAtDate: Date) {
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: [Self.sideloadDay5Identifier, Self.sideloadDay6Identifier])
@@ -399,6 +434,10 @@ public final class NotificationAndAudioAlarmManager: NSObject, ObservableObject,
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
+        if notification.request.identifier == Self.appTerminatedIdentifier {
+            completionHandler([])
+            return
+        }
         completionHandler([.banner, .sound, .list])
     }
 

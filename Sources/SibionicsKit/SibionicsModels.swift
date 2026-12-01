@@ -188,6 +188,72 @@ public enum TrendArrow: Int, Codable, Sendable {
         return .stable
     }
 
+    /// Computes a smoothed glucose rate (mg/dL per min) via OLS linear regression over the recent
+    /// 5–7 minute window so 1-minute quantization noise (0.1–0.2 mmol/L) never flips arrows to ↑↑/↓↓.
+    public static func smoothedRateMgdlPerMin(
+        currentMgdl: Double,
+        currentTimestampMs: Int64,
+        recentPoints: [(timestampMs: Int64, glucoseMgdl: Double)],
+        windowMs: Int64 = 7 * 60_000,
+        maxGapMs: Int64 = 15 * 60_000
+    ) -> Double {
+        guard currentMgdl.isFinite else { return 0.0 }
+        let sortedPrior = recentPoints
+            .filter {
+                $0.glucoseMgdl.isFinite &&
+                $0.timestampMs < currentTimestampMs &&
+                (currentTimestampMs - $0.timestampMs) <= maxGapMs
+            }
+            .sorted { $0.timestampMs < $1.timestampMs }
+        // Deduplicate identical timestamps (keeping the latest value) so repeats never bias OLS.
+        var prior: [(timestampMs: Int64, glucoseMgdl: Double)] = []
+        prior.reserveCapacity(sortedPrior.count)
+        for p in sortedPrior {
+            if let last = prior.last, last.timestampMs == p.timestampMs {
+                prior[prior.count - 1] = p
+            } else {
+                prior.append(p)
+            }
+        }
+        guard let immediatePrev = prior.last else { return 0.0 }
+
+        let inWindow = prior.filter { (currentTimestampMs - $0.timestampMs) <= windowMs }
+        if inWindow.count >= 2, let oldest = inWindow.first {
+            let spanMin = Double(currentTimestampMs - oldest.timestampMs) / 60_000.0
+            if spanMin >= 2.5 {
+                let baseTs = oldest.timestampMs
+                var pts = inWindow
+                pts.append((currentTimestampMs, currentMgdl))
+                let n = Double(pts.count)
+                var sumX = 0.0, sumY = 0.0, sumXX = 0.0, sumXY = 0.0
+                for p in pts {
+                    let x = Double(p.timestampMs - baseTs) / 60_000.0
+                    let y = p.glucoseMgdl
+                    sumX += x
+                    sumY += y
+                    sumXX += x * x
+                    sumXY += x * y
+                }
+                let den = n * sumXX - sumX * sumX
+                if den > 1e-6 {
+                    let slope = (n * sumXY - sumX * sumY) / den
+                    if slope.isFinite { return slope }
+                }
+            }
+        }
+
+        let targetTs = currentTimestampMs - 5 * 60_000
+        let anchor = prior.min { a, b in
+            let da = abs(a.timestampMs - targetTs)
+            let db = abs(b.timestampMs - targetTs)
+            if da != db { return da < db }
+            return a.timestampMs > b.timestampMs
+        } ?? immediatePrev
+        let dtMin = max(1.0, Double(currentTimestampMs - anchor.timestampMs) / 60_000.0)
+        let fallbackRate = (currentMgdl - anchor.glucoseMgdl) / dtMin
+        return fallbackRate.isFinite ? fallbackRate : 0.0
+    }
+
     public var symbol: String {
         switch self {
         case .notDetermined: return "•"
