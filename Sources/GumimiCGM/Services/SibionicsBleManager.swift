@@ -92,9 +92,37 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
     @Published public private(set) var batteryLevel: Int?
     @Published public private(set) var logs: [String] = []
 
+    private final class BackgroundTaskSlot: @unchecked Sendable {
+        private let lock = NSLock()
+        #if canImport(UIKit)
+        private var taskId: UIBackgroundTaskIdentifier = .invalid
+
+        var isActive: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return taskId != .invalid
+        }
+
+        func store(_ id: UIBackgroundTaskIdentifier) {
+            lock.lock()
+            taskId = id
+            lock.unlock()
+        }
+
+        func takeAndClear() -> UIBackgroundTaskIdentifier {
+            lock.lock()
+            let current = taskId
+            taskId = .invalid
+            lock.unlock()
+            return current
+        }
+        #endif
+    }
+
     public var onSamplesReceived: (@MainActor ([BlePacketSample]) -> Void)?
     public var onResetConfirmedBySensor: (@MainActor () -> Void)?
     public var onPeripheralBound: (@MainActor (UUID, String?, String?) -> Void)?
+    public var onBackgroundBurstWillEnd: (@MainActor () -> Void)?
 
     private var central: CBCentralManager!
     private var activePeripheral: CBPeripheral?
@@ -107,6 +135,9 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
     private var cursorIndex: Int = 1
     private var authAttemptedThisConnection = false
     private var chinesePollTimer: Timer?
+    private var pendingRestorePollTimer: Timer?
+    private var reconnectBackoffTimer: Timer?
+    private var batteryRetryTimer: Timer?
     private var candidateMacFromAdv: String?
     private var candidateMacFromSystemId: String?
 
@@ -119,7 +150,7 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
     private var dataRequestFallbackAttempts: Int = 0
     private var watchdogPollAttemptedForStall = false
     #if canImport(UIKit)
-    private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+    private let bgTaskSlot = BackgroundTaskSlot()
     private var bgTaskReleaseTimer: Timer?
     #endif
 
@@ -187,21 +218,51 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
            size > Self.maxPersistedLogBytes,
            let text = try? String(contentsOf: url, encoding: .utf8) {
             let trimmed = text.split(separator: "\n", omittingEmptySubsequences: true).suffix(Self.keptPersistedLogLines)
-            try? (trimmed.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+            let payload = Data((trimmed.joined(separator: "\n") + "\n").utf8)
+            #if os(iOS)
+            try? payload.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            #else
+            try? payload.write(to: url, options: [.atomic])
+            #endif
         }
     }
 
-    private func holdBackgroundExecutionBurst() {
+    public func holdBackgroundExecutionBurst(duration: TimeInterval = 8.0) {
         #if canImport(UIKit)
+        guard UIApplication.shared.applicationState != .active else { return }
         bgTaskReleaseTimer?.invalidate()
-        if bgTaskId == .invalid {
-            bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "SibionicsBLE") { [weak self] in
-                MainActor.assumeIsolated {
-                    self?.endBackgroundExecutionBurst()
+        if !bgTaskSlot.isActive {
+            let slot = bgTaskSlot
+            let newId = UIApplication.shared.beginBackgroundTask(withName: "SibionicsBLE") { [weak self] in
+                let expired = slot.takeAndClear()
+                if expired != .invalid {
+                    UIApplication.shared.endBackgroundTask(expired)
+                }
+                Task { @MainActor [weak self] in
+                    self?.bgTaskReleaseTimer?.invalidate()
+                    self?.bgTaskReleaseTimer = nil
+                    self?.onBackgroundBurstWillEnd?()
                 }
             }
+            if newId != .invalid {
+                slot.store(newId)
+            }
         }
-        bgTaskReleaseTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: false) { [weak self] _ in
+        let clamped = min(max(duration, 1.0), 10.0)
+        bgTaskReleaseTimer = Timer.scheduledTimer(withTimeInterval: clamped, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.endBackgroundExecutionBurst()
+            }
+        }
+        #endif
+    }
+
+    public func finishBackgroundExecutionBurstSoon(delaySeconds: TimeInterval = 0.5) {
+        #if canImport(UIKit)
+        guard bgTaskSlot.isActive else { return }
+        bgTaskReleaseTimer?.invalidate()
+        let clamped = min(max(delaySeconds, 0.2), 6.0)
+        bgTaskReleaseTimer = Timer.scheduledTimer(withTimeInterval: clamped, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.endBackgroundExecutionBurst()
             }
@@ -213,9 +274,10 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
         #if canImport(UIKit)
         bgTaskReleaseTimer?.invalidate()
         bgTaskReleaseTimer = nil
-        if bgTaskId != .invalid {
-            UIApplication.shared.endBackgroundTask(bgTaskId)
-            bgTaskId = .invalid
+        let current = bgTaskSlot.takeAndClear()
+        if current != .invalid {
+            onBackgroundBurstWillEnd?()
+            UIApplication.shared.endBackgroundTask(current)
         }
         #endif
     }
@@ -381,6 +443,12 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
     private func disconnectInternal(keepTarget: Bool) {
         chinesePollTimer?.invalidate()
         chinesePollTimer = nil
+        pendingRestorePollTimer?.invalidate()
+        pendingRestorePollTimer = nil
+        reconnectBackoffTimer?.invalidate()
+        reconnectBackoffTimer = nil
+        batteryRetryTimer?.invalidate()
+        batteryRetryTimer = nil
         central.stopScan()
         if let p = activePeripheral {
             central.cancelPeripheralConnection(p)
@@ -393,10 +461,14 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
         authAttemptedThisConnection = false
         batteryReadAttempts = 0
         batterySamples.removeAll()
+        lastDataSampleDate = nil
         streamingEnteredDate = nil
         dataRequestFallbackAttempts = 0
         watchdogPollAttemptedForStall = false
-        if !keepTarget { targetSensor = nil }
+        if !keepTarget {
+            targetSensor = nil
+            endBackgroundExecutionBurst()
+        }
     }
 
     private func attachAndConnect(_ peripheral: CBPeripheral) {
@@ -409,10 +481,7 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
         lastActivityDate = Date()
         let name = peripheral.name ?? targetSensor?.displayName ?? "Sibionics"
         connectionState = .connecting(name)
-        central.connect(peripheral, options: [
-            CBConnectPeripheralOptionNotifyOnDisconnectionKey: true,
-            CBConnectPeripheralOptionNotifyOnNotificationKey: true
-        ])
+        central.connect(peripheral, options: nil)
     }
 
     @discardableResult
@@ -471,9 +540,11 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
 
     private func handleNotification(_ data: Data) {
         lastActivityDate = Date()
+        pendingRestorePollTimer?.invalidate()
+        pendingRestorePollTimer = nil
         holdBackgroundExecutionBurst()
         log("RX (\(data.count)B): \(SibionicsProtocol.toHex(data))")
-        guard let sensor = targetSensor, let p = activePeripheral, let wc = writeChar else { return }
+        guard let sensor = targetSensor, let p = activePeripheral else { return }
 
         if sensor.variant.prefersChineseProtocol {
             switch SibionicsProtocol.parseChinese(data) {
@@ -514,15 +585,21 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
             switch resp {
             case .authAccepted:
                 log("Auth accepted -> sending activation")
-                writePacket(SibionicsProtocol.buildActivationPacket(), to: p, char: wc, label: "ACTIVATE")
+                if let wc = writeChar {
+                    writePacket(SibionicsProtocol.buildActivationPacket(), to: p, char: wc, label: "ACTIVATE")
+                }
             case .timeSyncNeeded:
                 log("Activation ACK -> sending time sync")
-                writePacket(SibionicsProtocol.buildTimeSyncPacket(), to: p, char: wc, label: "TIME_SYNC")
+                if let wc = writeChar {
+                    writePacket(SibionicsProtocol.buildTimeSyncPacket(), to: p, char: wc, label: "TIME_SYNC")
+                }
             case .dataRequested:
                 dataRequestFallbackAttempts = 0
                 lastDataRequestIndexSent = cursorIndex
                 log("Time sync ACK -> requesting data idx=\(cursorIndex)")
-                writePacket(SibionicsProtocol.buildDataRequestPacket(lastIndex: cursorIndex), to: p, char: wc, label: "DATA_REQ(\(cursorIndex))")
+                if let wc = writeChar {
+                    writePacket(SibionicsProtocol.buildDataRequestPacket(lastIndex: cursorIndex), to: p, char: wc, label: "DATA_REQ(\(cursorIndex))")
+                }
             case .streamingReady:
                 if status == 0x01 {
                     connectionState = .streaming
@@ -531,7 +608,7 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
                     log("V120 streaming ready (idx=\(lastDataRequestIndexSent))")
                 } else {
                     log("V120 DATA_REQ(\(lastDataRequestIndexSent)) rejected (status=\(status) err=\(errorCode))")
-                    if dataRequestFallbackAttempts == 0 && lastDataRequestIndexSent > 0 {
+                    if dataRequestFallbackAttempts == 0 && lastDataRequestIndexSent > 0, let wc = writeChar {
                         dataRequestFallbackAttempts = 1
                         let fallbackIdx = lastDataRequestIndexSent - 1
                         lastDataRequestIndexSent = fallbackIdx
@@ -541,7 +618,7 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
                             char: wc,
                             label: "DATA_REQ_FALLBACK(\(fallbackIdx))"
                         )
-                    } else if dataRequestFallbackAttempts == 1 && lastDataRequestIndexSent > 0 {
+                    } else if dataRequestFallbackAttempts == 1 && lastDataRequestIndexSent > 0, let wc = writeChar {
                         dataRequestFallbackAttempts = 2
                         lastDataRequestIndexSent = 0
                         writePacket(
@@ -613,10 +690,18 @@ public final class SibionicsBleManager: NSObject, ObservableObject {
             batteryLevel = pct
         }
         let decision = SibionicsBattery.stabilizationDecision(attemptCount: batteryReadAttempts, successfulSamples: batterySamples)
-        if decision == .continueReading && connectionState == .streaming {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 60.0) { [weak self] in
-                guard let self, let p = self.activePeripheral, let bc = self.batteryChar, p.state == .connected, self.connectionState == .streaming else { return }
-                p.readValue(for: bc)
+        batteryRetryTimer?.invalidate()
+        batteryRetryTimer = nil
+        if decision == .continueReading && (connectionState == .streaming || connectionState == .authenticating) {
+            batteryRetryTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: false) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          let p = self.activePeripheral,
+                          let bc = self.batteryChar,
+                          p.state == .connected,
+                          self.connectionState == .streaming else { return }
+                    p.readValue(for: bc)
+                }
             }
         }
     }
@@ -641,10 +726,28 @@ extension SibionicsBleManager: CBCentralManagerDelegate {
             let restoredList = (dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral]) ?? []
             self.holdBackgroundExecutionBurst()
             self.log("CoreBluetooth restored \(restoredList.count) peripheral(s) in background")
-            if let first = restoredList.first {
+            let targetUuid = self.targetSensor.flatMap { UUID(uuidString: $0.blePeripheralUUID) }
+            let chosen: CBPeripheral?
+            if let uuid = targetUuid {
+                chosen = restoredList.first(where: { $0.identifier == uuid }) ?? restoredList.first
+            } else {
+                chosen = restoredList.first
+            }
+            if let first = chosen {
                 self.activePeripheral = first
                 first.delegate = self
                 self.lastActivityDate = Date()
+                // Hydrate cached GATT characteristics immediately so any buffered wake-up FF31
+                // notification delivered before centralManagerDidUpdateState(.poweredOn) is handled cleanly.
+                if let services = first.services {
+                    for svc in services {
+                        for ch in svc.characteristics ?? [] {
+                            if ch.uuid == Self.uuidNotifyFF31 { self.notifyChar = ch }
+                            else if ch.uuid == Self.uuidWriteFF32 { self.writeChar = ch }
+                            else if ch.uuid == Self.uuidBatteryLevel { self.batteryChar = ch }
+                        }
+                    }
+                }
                 if central.state == .poweredOn {
                     self.resumeRestoredPeripheral(first)
                 }
@@ -654,38 +757,53 @@ extension SibionicsBleManager: CBCentralManagerDelegate {
 
     private func resumeRestoredPeripheral(_ peripheral: CBPeripheral) {
         if peripheral.state == .connected {
-            if let services = peripheral.services,
-               let ff30 = services.first(where: { $0.uuid == Self.uuidServiceFF30 }),
-               let chars = ff30.characteristics {
-                for ch in chars {
-                    if ch.uuid == Self.uuidNotifyFF31 { self.notifyChar = ch }
-                    else if ch.uuid == Self.uuidWriteFF32 { self.writeChar = ch }
+            if let services = peripheral.services {
+                if let batSvc = services.first(where: { $0.uuid == Self.uuidServiceBattery }),
+                   let batChar = batSvc.characteristics?.first(where: { $0.uuid == Self.uuidBatteryLevel }) {
+                    self.batteryChar = batChar
                 }
-                if let n = self.notifyChar, n.isNotifying, let wc = self.writeChar {
-                    self.connectionState = .streaming
-                    self.streamingEnteredDate = Date()
-                    self.watchdogPollAttemptedForStall = false
-                    self.log("Resumed already-notifying FF31 peripheral in background")
-                    if let s = self.targetSensor {
-                        if s.variant.prefersChineseProtocol {
-                            writePacket(
-                                SibionicsProtocol.buildChineseDataRequest(lastIndex: cursorIndex, macAddress: resolvedMacBytes(for: s)),
-                                to: peripheral,
-                                char: wc,
-                                label: "RESUME_CN(\(cursorIndex))"
-                            )
-                        } else {
-                            dataRequestFallbackAttempts = 0
-                            lastDataRequestIndexSent = cursorIndex
-                            writePacket(
-                                SibionicsProtocol.buildDataRequestPacket(lastIndex: cursorIndex),
-                                to: peripheral,
-                                char: wc,
-                                label: "RESUME_REQ(\(cursorIndex))"
-                            )
-                        }
+                if let ff30 = services.first(where: { $0.uuid == Self.uuidServiceFF30 }),
+                   let chars = ff30.characteristics {
+                    for ch in chars {
+                        if ch.uuid == Self.uuidNotifyFF31 { self.notifyChar = ch }
+                        else if ch.uuid == Self.uuidWriteFF32 { self.writeChar = ch }
                     }
-                    return
+                    if let n = self.notifyChar, n.isNotifying, self.writeChar != nil {
+                        self.connectionState = .streaming
+                        self.streamingEnteredDate = Date()
+                        self.watchdogPollAttemptedForStall = false
+                        self.log("Resumed already-notifying FF31 peripheral in background")
+                        // Give CoreBluetooth 2.5s to deliver any buffered FF31 notification that woke us
+                        // before sending an explicit catch-up DATA_REQ.
+                        self.pendingRestorePollTimer?.invalidate()
+                        self.pendingRestorePollTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
+                            Task { @MainActor [weak self] in
+                                guard let self,
+                                      let s = self.targetSensor,
+                                      let active = self.activePeripheral,
+                                      active.state == .connected,
+                                      let writeChar = self.writeChar else { return }
+                                if s.variant.prefersChineseProtocol {
+                                    self.writePacket(
+                                        SibionicsProtocol.buildChineseDataRequest(lastIndex: self.cursorIndex, macAddress: self.resolvedMacBytes(for: s)),
+                                        to: active,
+                                        char: writeChar,
+                                        label: "RESUME_CN(\(self.cursorIndex))"
+                                    )
+                                } else {
+                                    self.dataRequestFallbackAttempts = 0
+                                    self.lastDataRequestIndexSent = self.cursorIndex
+                                    self.writePacket(
+                                        SibionicsProtocol.buildDataRequestPacket(lastIndex: self.cursorIndex),
+                                        to: active,
+                                        char: writeChar,
+                                        label: "RESUME_REQ(\(self.cursorIndex))"
+                                    )
+                                }
+                            }
+                        }
+                        return
+                    }
                 }
             }
             self.connectionState = .connecting(self.targetSensor?.displayName ?? peripheral.name ?? "Sibionics")
@@ -697,10 +815,7 @@ extension SibionicsBleManager: CBCentralManagerDelegate {
         } else if peripheral.state == .disconnected && self.targetSensor != nil {
             self.log("Reconnecting restored peripheral \(peripheral.identifier.uuidString)")
             self.connectionState = .connecting(self.targetSensor?.displayName ?? peripheral.name ?? "Sibionics")
-            self.central.connect(peripheral, options: [
-                CBConnectPeripheralOptionNotifyOnDisconnectionKey: true,
-                CBConnectPeripheralOptionNotifyOnNotificationKey: true
-            ])
+            self.central.connect(peripheral, options: nil)
         } else if peripheral.state == .connecting {
             self.connectionState = .connecting(self.targetSensor?.displayName ?? peripheral.name ?? "Sibionics")
         }
@@ -773,6 +888,8 @@ extension SibionicsBleManager: CBCentralManagerDelegate {
     nonisolated public func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         MainActor.assumeIsolated {
             guard self.activePeripheral?.identifier == peripheral.identifier else { return }
+            self.reconnectBackoffTimer?.invalidate()
+            self.reconnectBackoffTimer = nil
             self.lastActivityDate = Date()
             self.holdBackgroundExecutionBurst()
             self.log("Connected to \(peripheral.name ?? peripheral.identifier.uuidString)")
@@ -790,10 +907,18 @@ extension SibionicsBleManager: CBCentralManagerDelegate {
             self.lastActivityDate = Date()
             self.log("Failed to connect: \(error?.localizedDescription ?? "unknown")")
             if self.targetSensor != nil {
-                self.central.connect(peripheral, options: [
-                    CBConnectPeripheralOptionNotifyOnDisconnectionKey: true,
-                    CBConnectPeripheralOptionNotifyOnNotificationKey: true
-                ])
+                self.reconnectBackoffTimer?.invalidate()
+                self.reconnectBackoffTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: false) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              self.targetSensor != nil,
+                              self.central.state == .poweredOn,
+                              let p = self.activePeripheral,
+                              p.identifier == peripheral.identifier,
+                              p.state == .disconnected else { return }
+                        self.central.connect(p, options: nil)
+                    }
+                }
             } else {
                 self.activePeripheral = nil
             }
@@ -817,12 +942,11 @@ extension SibionicsBleManager: CBCentralManagerDelegate {
             self.dataRequestFallbackAttempts = 0
             self.watchdogPollAttemptedForStall = false
             self.chinesePollTimer?.invalidate()
+            self.pendingRestorePollTimer?.invalidate()
+            self.pendingRestorePollTimer = nil
             if let s = self.targetSensor {
                 self.connectionState = .connecting(s.displayName)
-                self.central.connect(peripheral, options: [
-                    CBConnectPeripheralOptionNotifyOnDisconnectionKey: true,
-                    CBConnectPeripheralOptionNotifyOnNotificationKey: true
-                ])
+                self.central.connect(peripheral, options: nil)
             } else {
                 self.activePeripheral = nil
                 self.connectionState = .idle

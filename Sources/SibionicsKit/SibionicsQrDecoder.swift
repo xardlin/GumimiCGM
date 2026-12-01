@@ -302,7 +302,13 @@ public enum SibionicsQrDecoder {
         }
 
         let baseId = bleCandidate.isEmpty ? (probeCode.isEmpty ? shortCode : probeCode) : bleCandidate
-        let sensorId = "SIBI:" + baseId
+        let sensorId: String
+        if variant == .sibionics2, !probeCode.isEmpty, baseId != probeCode {
+            // Reusable Sibionics 2 transmitter + disposable needle: keep each needle's history & V116A state isolated.
+            sensorId = "SIBI:\(baseId):\(probeCode)"
+        } else {
+            sensorId = "SIBI:" + baseId
+        }
         let displayName = bleCandidate.isEmpty ? variant.shortLabelRu : bleCandidate
 
         return DecodedSetupIdentity(

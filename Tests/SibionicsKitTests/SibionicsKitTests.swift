@@ -455,4 +455,75 @@ final class SibionicsKitTests: XCTestCase {
         XCTAssertEqual(SibionicsProtocol.parseV120(okAck), .handshake(.streamingReady, status: 0x01, errorCode: 0x00))
         XCTAssertEqual(SibionicsProtocol.parseV120(errAck), .handshake(.streamingReady, status: 0x00, errorCode: 0x05))
     }
+
+    func testSplitNeedleReplacementDistinctSensorIdAndForceResetBridge() {
+        let probeA = "EU2VCZUQPSHD5Q"
+        XCTAssertNotNil(SibionicsProbeSensitivity.tryDecode(probeA))
+
+        let id1 = SibionicsQrDecoder.buildIdentity(
+            probeQrOrCode: probeA,
+            transmitterQrOrBleName: "P22603WGPS",
+            variant: .sibionics2
+        )
+        let idNoProbe = SibionicsQrDecoder.buildIdentity(
+            probeQrOrCode: "",
+            transmitterQrOrBleName: "P22603WGPS",
+            variant: .sibionics2
+        )
+        XCTAssertEqual(id1.bleName, "P22603WGPS")
+        XCTAssertEqual(id1.probeCode, probeA)
+        XCTAssertEqual(id1.sensorId, "SIBI:P22603WGPS:\(probeA)")
+        XCTAssertNotEqual(id1.sensorId, idNoProbe.sensorId)
+
+        // Switching to a new needle with the SAME sensitivity must wipe V116A state when forceReset == true
+        let bridge = SibionicsAlgorithmBridge(variant: .sibionics2, sensitivity: 1.44)
+        let freshHash = bridge.stateHashHex()
+        _ = bridge.processMinuteSample(rawMmol: 6.5, temperatureC: 34.0, index: 1, mode: .live)
+        _ = bridge.processMinuteSample(rawMmol: 6.8, temperatureC: 34.0, index: 2, mode: .live)
+        let afterSamplesHash = bridge.stateHashHex()
+        XCTAssertNotEqual(freshHash, afterSamplesHash)
+
+        bridge.configure(variant: .sibionics2, sensitivity: 1.44, forceReset: false)
+        XCTAssertEqual(bridge.stateHashHex(), afterSamplesHash)
+
+        bridge.configure(variant: .sibionics2, sensitivity: 1.44, forceReset: true)
+        XCTAssertEqual(bridge.stateHashHex(), freshHash)
+
+        // Warm-up reconnect fallback at index == 1 (previousNextIndex == 2) must NOT trigger a false epoch restart
+        XCTAssertFalse(
+            SibionicsSessionPolicy.isConfirmedIndexRestart(
+                index: 1,
+                previousNextIndex: 2,
+                isCurrentReading: true,
+                isRehydrating: false
+            )
+        )
+        // Genuine restart from minute >= 2 back to index 0 or 1 MUST trigger
+        XCTAssertTrue(
+            SibionicsSessionPolicy.isConfirmedIndexRestart(
+                index: 1,
+                previousNextIndex: 5,
+                isCurrentReading: true,
+                isRehydrating: false
+            )
+        )
+        XCTAssertTrue(
+            SibionicsSessionPolicy.isConfirmedIndexRestart(
+                index: 0,
+                previousNextIndex: 2,
+                isCurrentReading: true,
+                isRehydrating: false
+            )
+        )
+
+        // AlarmEvaluator snooze persistence round-trip
+        let nowMs: Int64 = 1_796_000_000_000
+        let eval1 = AlarmEvaluator()
+        eval1.snoozeAll(minutes: 30, nowMs: nowMs)
+        let exported = eval1.exportSnoozes(nowMs: nowMs)
+        let eval2 = AlarmEvaluator()
+        eval2.restoreSnoozes(exported, nowMs: nowMs + 60_000)
+        XCTAssertTrue(eval2.isSnoozed(.high, nowMs: nowMs + 60_000))
+        XCTAssertFalse(eval2.isSnoozed(.high, nowMs: nowMs + 31 * 60_000))
+    }
 }

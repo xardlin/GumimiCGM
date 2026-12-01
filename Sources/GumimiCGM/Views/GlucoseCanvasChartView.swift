@@ -180,22 +180,28 @@ struct GlucoseCanvasChartView: View {
                     var plotCtx = ctx
                     plotCtx.clip(to: Path(CGRect(x: leftPad, y: topPad, width: plotW, height: plotH)))
 
-                    // Reset epoch boundary lines
+                    // Sensor / reset epoch boundary lines
+                    var lastSensorId: String?
                     var lastEpoch: Int?
                     for r in readings {
-                        if let le = lastEpoch, r.sessionEpoch != le {
+                        let sensorChanged = (lastSensorId != nil && r.sensorId != lastSensorId)
+                        let epochChanged = (!sensorChanged && lastEpoch != nil && r.sessionEpoch != lastEpoch)
+                        if sensorChanged || epochChanged {
                             let x = xFor(r.timestampMs)
                             if x >= leftPad && x <= leftPad + plotW {
                                 var epPath = Path()
                                 epPath.move(to: CGPoint(x: x, y: topPad))
                                 epPath.addLine(to: CGPoint(x: x, y: topPad + plotH))
-                                plotCtx.stroke(epPath, with: .color(GumimiTheme.forecast.opacity(0.6)), style: StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
-                                let epLabel = Text("Сброс #\(r.sessionEpoch + 1)")
+                                let lineCol = sensorChanged ? GumimiTheme.inRange : GumimiTheme.forecast
+                                plotCtx.stroke(epPath, with: .color(lineCol.opacity(0.65)), style: StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
+                                let labelText = sensorChanged ? "Новая игла" : "Сброс #\(r.sessionEpoch + 1)"
+                                let epLabel = Text(labelText)
                                     .font(.system(size: 9, weight: .semibold))
-                                    .foregroundColor(GumimiTheme.forecast)
+                                    .foregroundColor(lineCol)
                                 plotCtx.draw(epLabel, at: CGPoint(x: x + 4, y: topPad + 8), anchor: .leading)
                             }
                         }
+                        lastSensorId = r.sensorId
                         lastEpoch = r.sessionEpoch
                     }
 
@@ -250,7 +256,10 @@ struct GlucoseCanvasChartView: View {
                             plotCtx.fill(uncBand, with: .color(GumimiTheme.inRange.opacity(0.14)))
                         }
                         for r in uncReadings {
-                            if let prev = segment.last, (r.timestampMs - prev.timestampMs) > 20 * 60_000 {
+                            if let prev = segment.last,
+                               (r.timestampMs - prev.timestampMs) > 20 * 60_000
+                                || r.sensorId != prev.sensorId
+                                || r.sessionEpoch != prev.sessionEpoch {
                                 flushUncSegment(segment)
                                 segment.removeAll(keepingCapacity: true)
                             }
@@ -259,12 +268,14 @@ struct GlucoseCanvasChartView: View {
                         flushUncSegment(segment)
                     }
 
-                    // Readings segments colored by zone (break segments across >20m gaps)
+                    // Readings segments colored by zone (break segments across >20m gaps or needle/epoch changes)
                     if readings.count >= 2 {
                         for i in 1..<readings.count {
                             let prev = readings[i - 1]
                             let curr = readings[i]
-                            if curr.timestampMs - prev.timestampMs > 20 * 60_000 { continue }
+                            if curr.timestampMs - prev.timestampMs > 20 * 60_000
+                                || curr.sensorId != prev.sensorId
+                                || curr.sessionEpoch != prev.sessionEpoch { continue }
                             let p1 = CGPoint(x: xFor(prev.timestampMs), y: yFor(prev.glucoseMgdl))
                             let p2 = CGPoint(x: xFor(curr.timestampMs), y: yFor(curr.glucoseMgdl))
                             var seg = Path()

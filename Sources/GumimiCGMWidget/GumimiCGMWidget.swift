@@ -121,7 +121,7 @@ struct GlucoseTimelineProvider: TimelineProvider {
             let resolved = fresh ?? loadCachedPayload()
             let now = Date()
             let entry = GlucoseWidgetEntry(date: now, payload: resolved, isPlaceholder: false)
-            let nextUpdate = Calendar.current.date(byAdding: .minute, value: 1, to: now) ?? now.addingTimeInterval(60)
+            let nextUpdate = Calendar.current.date(byAdding: .minute, value: 15, to: now) ?? now.addingTimeInterval(900)
             completion(Timeline(entries: [entry], policy: .after(nextUpdate)))
         }
     }
@@ -158,11 +158,11 @@ struct GumimiWidgetEntryView: View {
         Color(red: 0.06, green: 0.08, blue: 0.12)
     }
 
-    private var timeFormatter: DateFormatter {
+    private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm"
         return f
-    }
+    }()
 
     var body: some View {
         switch family {
@@ -197,7 +197,7 @@ struct GumimiWidgetEntryView: View {
                         .foregroundColor(.white.opacity(0.75))
                         .lineLimit(1)
                     Spacer()
-                    Text(timeFormatter.string(from: p.readingDate))
+                    Text(Self.timeFormatter.string(from: p.readingDate))
                         .font(.caption2.monospacedDigit())
                         .foregroundColor(age > 10 ? .orange : .white.opacity(0.6))
                 }
@@ -269,7 +269,7 @@ struct GumimiWidgetEntryView: View {
                             .foregroundColor(age > 15 ? .gray : p.statusColor)
                     }
 
-                    Text("Δ \(p.displayDelta) • \(timeFormatter.string(from: p.readingDate))")
+                    Text("Δ \(p.displayDelta) • \(Self.timeFormatter.string(from: p.readingDate))")
                         .font(.caption2.monospacedDigit())
                         .foregroundColor(.white.opacity(0.75))
 
@@ -337,11 +337,11 @@ struct GumimiWidgetEntryView: View {
                         .foregroundColor(.secondary)
                 }
                 if let f30 = p.displayForecast30 {
-                    Text("30м: \(f30) • \(timeFormatter.string(from: p.readingDate))")
+                    Text("30м: \(f30) • \(Self.timeFormatter.string(from: p.readingDate))")
                         .font(.caption2.monospacedDigit())
                         .foregroundColor(.secondary)
                 } else {
-                    Text("Замер: \(timeFormatter.string(from: p.readingDate))")
+                    Text("Замер: \(Self.timeFormatter.string(from: p.readingDate))")
                         .font(.caption2.monospacedDigit())
                         .foregroundColor(.secondary)
                 }
@@ -487,10 +487,18 @@ struct GumimiGlucoseLiveActivity: Widget {
         return f
     }()
 
+    private static func isStale(_ context: ActivityViewContext<GumimiLiveActivityAttributes>) -> Bool {
+        if #available(iOS 16.2, *) {
+            return context.isStale
+        }
+        return false
+    }
+
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: GumimiLiveActivityAttributes.self) { context in
             let state = context.state
-            let color = state.statusColor
+            let isStale = Self.isStale(context)
+            let color = isStale ? Color.gray : state.statusColor
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 5) {
@@ -504,7 +512,7 @@ struct GumimiGlucoseLiveActivity: Widget {
                         Spacer()
                         Text(Self.timeFormatter.string(from: state.readingDate))
                             .font(.caption2.monospacedDigit())
-                            .foregroundColor(.white.opacity(0.65))
+                            .foregroundColor(isStale ? .orange : .white.opacity(0.65))
                     }
 
                     HStack(alignment: .firstTextBaseline, spacing: 5) {

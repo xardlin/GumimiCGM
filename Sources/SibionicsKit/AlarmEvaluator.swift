@@ -196,6 +196,30 @@ public final class AlarmEvaluator {
 
     public init() {}
 
+    public func resetTransientState() {
+        fastDropState.reset()
+        fastRiseState.reset()
+        forecastLowPolicy.reset()
+        lastFiredMs.removeAll()
+    }
+
+    public func exportSnoozes(nowMs: Int64) -> [String: Int64] {
+        var out: [String: Int64] = [:]
+        for (kind, until) in snoozedUntilMs where until > nowMs {
+            out[kind.rawValue] = until
+        }
+        return out
+    }
+
+    public func restoreSnoozes(_ raw: [String: Int64], nowMs: Int64) {
+        snoozedUntilMs.removeAll()
+        for (key, until) in raw where until > nowMs {
+            if let kind = AlarmKind(rawValue: key) {
+                snoozedUntilMs[kind] = until
+            }
+        }
+    }
+
     public func snooze(kind: AlarmKind, minutes: Int, nowMs: Int64) {
         snoozedUntilMs[kind] = nowMs + Int64(max(minutes, 1)) * 60_000
     }

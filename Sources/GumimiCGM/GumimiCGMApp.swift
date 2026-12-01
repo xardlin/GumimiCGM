@@ -4,6 +4,15 @@ import UIKit
 
 @MainActor
 final class GumimiAppDelegate: NSObject, UIApplicationDelegate {
+    private static func appStateLabel(_ state: UIApplication.State) -> String {
+        switch state {
+        case .active: return "active"
+        case .inactive: return "inactive"
+        case .background: return "background"
+        @unknown default: return "unknown"
+        }
+    }
+
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
@@ -12,13 +21,36 @@ final class GumimiAppDelegate: NSObject, UIApplicationDelegate {
         // background relaunches (willRestoreState) work even before any SwiftUI scene mounts.
         let btIds = launchOptions?[.bluetoothCentrals] as? [String]
         let state = AppStateViewModel.shared
+        let stateStr = Self.appStateLabel(application.applicationState)
         state.bleManager.appendExternalLog(
             btIds != nil
-                ? "App relaunched in background by CoreBluetooth: \(btIds!.joined(separator: ","))"
-                : "App launched normally"
+                ? "App relaunched in background by CoreBluetooth [\(stateStr)]: \(btIds!.joined(separator: ","))"
+                : "App launched [\(stateStr)] (keepAliveOptIn=\(state.backgroundKeepAliveEnabled))"
         )
-        state.alarmManager.ensureKeepAliveRunning()
+        if state.shouldRunAudioKeepAlive {
+            state.alarmManager.ensureKeepAliveRunning()
+        }
         return true
+    }
+
+    func applicationWillTerminate(_ application: UIApplication) {
+        let state = AppStateViewModel.shared
+        state.bleManager.appendExternalLog("App will terminate [\(Self.appStateLabel(application.applicationState))]")
+        state.store.checkpointForBackground()
+    }
+
+    func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
+        AppStateViewModel.shared.bleManager.appendExternalLog(
+            "Memory warning [\(Self.appStateLabel(application.applicationState))]"
+        )
+    }
+
+    func applicationProtectedDataWillBecomeUnavailable(_ application: UIApplication) {
+        AppStateViewModel.shared.bleManager.appendExternalLog("Device locked (protected data unavailable)")
+    }
+
+    func applicationProtectedDataDidBecomeAvailable(_ application: UIApplication) {
+        AppStateViewModel.shared.bleManager.appendExternalLog("Device unlocked (protected data available)")
     }
 }
 #endif

@@ -10,15 +10,27 @@ struct SibionicsSetupWizardView: View {
     @EnvironmentObject var appState: AppStateViewModel
     @Environment(\.dismiss) private var dismiss
 
-    @State private var selectedVariant: SibionicsVariant = .sibionics2
+    private let replacingSensor: SensorRecord?
+
+    @State private var selectedVariant: SibionicsVariant
     @State private var probeCodeInput: String = ""
-    @State private var transmitterInput: String = ""
-    @State private var macInput: String = ""
+    @State private var transmitterInput: String
+    @State private var macInput: String
     @State private var selectedBleUUID: UUID?
     @State private var scannerTarget: ScanTarget?
     @State private var probePhotoItem: PhotosPickerItem?
     @State private var transmitterPhotoItem: PhotosPickerItem?
     @State private var statusMessage: String?
+    @State private var didStartWizardScan: Bool = false
+    @State private var didSaveNewSensor: Bool = false
+
+    init(replacingSensor: SensorRecord? = nil) {
+        self.replacingSensor = replacingSensor
+        _selectedVariant = State(initialValue: replacingSensor?.variant ?? .sibionics2)
+        _transmitterInput = State(initialValue: replacingSensor?.bleName ?? "")
+        _macInput = State(initialValue: replacingSensor?.macAddress ?? "")
+        _selectedBleUUID = State(initialValue: replacingSensor.flatMap { UUID(uuidString: $0.blePeripheralUUID) })
+    }
 
     enum ScanTarget: Identifiable {
         case probe, transmitter
@@ -36,6 +48,14 @@ struct SibionicsSetupWizardView: View {
     var body: some View {
         NavigationStack {
             Form {
+                if let prev = replacingSensor {
+                    Section("Замена иглы на трансмиттере \(prev.displayName)") {
+                        Text("1. Отсоедините трансмиттер \(prev.displayName) от старой иглы и закрепите его на новой игле.\n2. Отсканируйте QR / DataMatrix с коробки новой иглы (敷贴器组件包) ниже.\n3. Трансмиттер и MAC уже подставлены. Вся история старой иглы полностью сохранится.")
+                            .font(.caption)
+                            .foregroundColor(GumimiTheme.inRange)
+                    }
+                }
+
                 Section("1. Модель датчика") {
                     Picker("Тип датчика", selection: $selectedVariant) {
                         ForEach(SibionicsVariant.allCases) { v in
@@ -71,6 +91,10 @@ struct SibionicsSetupWizardView: View {
                         Text(previewIdentity.sensitivitySourceRu)
                             .font(.caption.bold())
                             .foregroundColor(GumimiTheme.inRange)
+                    } else if replacingSensor != nil && selectedVariant == .sibionics2 {
+                        Text("Отсканируйте код с новой коробки иглы — без него будет использована стандартная чувствительность 1.27.")
+                            .font(.caption)
+                            .foregroundColor(GumimiTheme.high)
                     }
                 }
 
@@ -93,6 +117,7 @@ struct SibionicsSetupWizardView: View {
                     }
 
                     Button {
+                        didStartWizardScan = true
                         appState.bleManager.startScanForWizard()
                     } label: {
                         HStack {
@@ -146,7 +171,11 @@ struct SibionicsSetupWizardView: View {
 
                 Section {
                     Button {
-                        appState.bleManager.stopScan()
+                        if didStartWizardScan {
+                            appState.bleManager.stopScan()
+                            didStartWizardScan = false
+                        }
+                        didSaveNewSensor = true
                         appState.pairNewSensor(
                             variant: selectedVariant,
                             probeQrOrCode: probeCodeInput,
@@ -156,7 +185,7 @@ struct SibionicsSetupWizardView: View {
                         )
                         dismiss()
                     } label: {
-                        Text("Сохранить и подключить датчик")
+                        Text(replacingSensor != nil ? "Запустить новую иглу" : "Сохранить и подключить датчик")
                             .font(.headline)
                             .frame(maxWidth: .infinity)
                             .foregroundColor(.black)
@@ -165,7 +194,7 @@ struct SibionicsSetupWizardView: View {
                     .disabled(probeCodeInput.trimmingCharacters(in: .whitespaces).isEmpty && transmitterInput.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
-            .navigationTitle("Подключение Sibionics")
+            .navigationTitle(replacingSensor != nil ? "Замена иглы" : "Подключение Sibionics")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Закрыть") {
@@ -185,7 +214,11 @@ struct SibionicsSetupWizardView: View {
                 }
             }
             .onDisappear {
-                appState.bleManager.stopScan()
+                // Only cancel wizard scan if user dismissed without saving; never stop
+                // a freshly started connection scan kicked off by pairNewSensor().
+                if didStartWizardScan && !didSaveNewSensor {
+                    appState.bleManager.stopScan()
+                }
             }
         }
     }

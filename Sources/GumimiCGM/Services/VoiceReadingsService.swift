@@ -4,11 +4,16 @@ import SibionicsKit
 
 /// Announces live CGM readings, trend, 30-min forecast, and urgent alarms in Russian using AVSpeechSynthesizer.
 @MainActor
-public final class VoiceReadingsService {
+public final class VoiceReadingsService: NSObject, AVSpeechSynthesizerDelegate {
     private let synthesizer = AVSpeechSynthesizer()
     private var lastSpokenAt: Date?
 
-    public init() {}
+    public var onSpeechFinished: (@MainActor () -> Void)?
+
+    public override init() {
+        super.init()
+        synthesizer.delegate = self
+    }
 
     public func speakReadingIfDue(
         _ reading: GlucoseReading,
@@ -82,7 +87,7 @@ public final class VoiceReadingsService {
     private func speakText(_ text: String, interrupt: Bool) {
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, options: [.duckOthers])
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .duckOthers])
             try session.setActive(true)
         } catch {
             // Best-effort audio session activation
@@ -94,5 +99,19 @@ public final class VoiceReadingsService {
         utterance.voice = AVSpeechSynthesisVoice(language: "ru-RU")
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 0.96
         synthesizer.speak(utterance)
+    }
+
+    nonisolated public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            guard let self, !self.synthesizer.isSpeaking else { return }
+            self.onSpeechFinished?()
+        }
+    }
+
+    nonisolated public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            guard let self, !self.synthesizer.isSpeaking else { return }
+            self.onSpeechFinished?()
+        }
     }
 }

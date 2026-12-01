@@ -5,7 +5,7 @@ import SibionicsKit
 public actor NightscoutSyncService {
     public init() {}
 
-    public func uploadReading(_ reading: GlucoseReading, baseURL: String, apiSecret: String) async {
+    public func uploadReading(_ reading: GlucoseReading, baseURL: String, apiSecret: String, timeoutInterval: TimeInterval = 15) async {
         let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard !trimmed.isEmpty, let url = URL(string: trimmed + "/api/v1/entries.json") else { return }
 
@@ -22,7 +22,7 @@ public actor NightscoutSyncService {
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 15
+        req.timeoutInterval = timeoutInterval
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if !apiSecret.isEmpty {
             let digest = Insecure.SHA1.hash(data: Data(apiSecret.utf8))

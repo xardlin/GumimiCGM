@@ -90,8 +90,8 @@ struct SettingsAndAlarmsView: View {
                     Stepper("Потеря сигнала через \(appState.alarmSettings.signalLossMinutes) мин", value: $appState.alarmSettings.signalLossMinutes, in: 5...60, step: 5)
                     Stepper("Пауза «Тише» на \(appState.alarmSettings.snoozeMinutes) мин", value: $appState.alarmSettings.snoozeMinutes, in: 10...120, step: 10)
                     Toggle("Усиленный звук в фоне", isOn: $appState.alarmSettings.backgroundAudioOverride)
-                    Toggle("Не засыпать в фоне 24/7 (тихий звук)", isOn: $appState.backgroundKeepAliveEnabled)
-                    Text("Статус фона: \(appState.alarmManager.keepAliveStatusRu). Удерживает приложение активным при заблокированном экране (как закрепление в памяти на Android), чтобы Bluetooth, виджет и Apple Watch обновлялись без задержек. Не мешает музыке и звонкам.")
+                    Toggle("Тихий аудио-поток в фоне (GS1 CN / Наблюдатель / Siri)", isOn: $appState.backgroundKeepAliveEnabled)
+                    Text("Режим: \(appState.alarmManager.keepAliveStatusRu). Для Sibionics 2 / GS1 EU / Hematonix / GS3 держите ВЫКЛ — нативный Bluetooth сам будит приложение раз в минуту и позволяет iOS обновлять Dynamic Island и экран блокировки. Включайте только для китайского GS1 CN, Nightscout Наблюдателя или Siri на заблокированном экране (iOS запрещает обновлять Live Activity при воспроизведении фонового аудио).")
                         .font(.caption)
                         .foregroundColor(GumimiTheme.textSecondary)
 

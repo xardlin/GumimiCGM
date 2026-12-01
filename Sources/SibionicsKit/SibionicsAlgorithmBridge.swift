@@ -54,11 +54,11 @@ public final class SibionicsAlgorithmBridge {
         sib_v115g_init(&v115State, self.decodedSensitivity)
     }
 
-    public func configure(variant: SibionicsVariant, sensitivity: Double) {
+    public func configure(variant: SibionicsVariant, sensitivity: Double, forceReset: Bool = false) {
         lock.lock()
         defer { lock.unlock() }
         let norm = Float(sensitivity.isFinite ? sensitivity : 1.27)
-        if self.variant == variant && norm.bitPattern == self.decodedSensitivity.bitPattern {
+        if !forceReset && self.variant == variant && norm.bitPattern == self.decodedSensitivity.bitPattern {
             return
         }
         self.variant = variant

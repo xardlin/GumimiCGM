@@ -65,7 +65,7 @@ public final class CalendarBridgeService: ObservableObject {
             return
         }
         let now = Date()
-        if !force, let last = lastPublishedAt, now.timeIntervalSince(last) < 25.0 {
+        if !force, let last = lastPublishedAt, now.timeIntervalSince(last) < 175.0 {
             return
         }
         guard let calendar = ensureCalendar() else {

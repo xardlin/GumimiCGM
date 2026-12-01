@@ -113,7 +113,9 @@ public enum SibionicsSessionPolicy {
         isCurrentReading: Bool,
         isRehydrating: Bool
     ) -> Bool {
-        !isRehydrating && isCurrentReading && index <= 1 && previousNextIndex > 1
+        // Require strictly lower than the last processed index (previousNextIndex - 1),
+        // so re-receiving index == 1 via DATA_REQ_FALLBACK(1) during warm-up never falsely resets the epoch.
+        !isRehydrating && isCurrentReading && index <= 1 && index < (previousNextIndex - 1) && previousNextIndex > 1
     }
 
     public static func restartedSessionStartMs(

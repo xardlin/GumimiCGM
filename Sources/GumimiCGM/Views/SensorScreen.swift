@@ -5,6 +5,7 @@ import SibionicsKit
 struct SensorScreen: View {
     @EnvironmentObject var appState: AppStateViewModel
     @State private var showWizard = false
+    @State private var showReplaceNeedleWizard = false
     @State private var showResetConfirm = false
     @State private var showRemoveSensorDialog = false
     @State private var showBleLogs = false
@@ -27,8 +28,17 @@ struct SensorScreen: View {
                 }
 
                 Section("Управление и диагностика") {
-                    Toggle("Не засыпать в фоне 24/7 (тихий звук)", isOn: $appState.backgroundKeepAliveEnabled)
+                    Toggle("Тихий аудио-поток (только GS1 CN / Наблюдатель / Siri)", isOn: $appState.backgroundKeepAliveEnabled)
                     Toggle("Dynamic Island / Экран блокировки", isOn: $appState.liveActivityEnabled)
+
+                    if let sensor = appState.activeSensor, sensor.variant == .sibionics2 {
+                        Button {
+                            showReplaceNeedleWizard = true
+                        } label: {
+                            Label("Заменить иглу (тот же трансмиттер)", systemImage: "arrow.triangle.swap")
+                                .foregroundColor(GumimiTheme.inRange)
+                        }
+                    }
 
                     Button {
                         showWizard = true
@@ -65,6 +75,9 @@ struct SensorScreen: View {
             .navigationTitle("Датчик и продление")
             .sheet(isPresented: $showWizard) {
                 SibionicsSetupWizardView()
+            }
+            .sheet(isPresented: $showReplaceNeedleWizard) {
+                SibionicsSetupWizardView(replacingSensor: appState.activeSensor)
             }
             .sheet(isPresented: $showBleLogs) {
                 BleLogsSheet()
@@ -121,6 +134,14 @@ struct SensorScreen: View {
                     Text("Батарея трансмиттера")
                     Spacer()
                     Text("\(bat)%").monospacedDigit().foregroundColor(bat > 20 ? GumimiTheme.inRange : GumimiTheme.low)
+                }
+            }
+            if s.variant == .sibionics2 {
+                Button {
+                    showReplaceNeedleWizard = true
+                } label: {
+                    Label("Заменить иглу (оставить трансмиттер \(s.displayName))", systemImage: "arrow.triangle.swap")
+                        .foregroundColor(GumimiTheme.inRange)
                 }
             }
             if appState.bleManager.connectionState == .idle {

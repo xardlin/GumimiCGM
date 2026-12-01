@@ -1,6 +1,9 @@
 import Foundation
 import SwiftUI
 import SibionicsKit
+#if canImport(UIKit)
+import UIKit
+#endif
 #if canImport(WidgetKit)
 import WidgetKit
 #endif
@@ -189,12 +192,32 @@ public final class AppStateViewModel: ObservableObject {
     private var backfillSettleTimer: Timer?
     private var lastBackfillUiRefreshMs: Int64 = 0
     private var mlTrainingTask: Task<Void, Never>?
+    private var backgroundWorkTask: Task<Void, Never>?
     private var lastAdaptiveTrainMs: Int64 = 0
     private var lastForecastSnapshotMs: Int64 = 0
     private var lastManualResetSentMs: Int64 = 0
+    private var lastWidgetReloadMs: Int64 = 0
+    private var lastWidgetGlucoseMgdl: Double = .nan
+    private var lastProcessedEpochIndex: Int = -1
     private var activeLowStartedMs: Int64?
     private var activeCalibrationAnchors: [CalibrationPoint] = []
     private var isBleManuallyPaused = false
+
+    private var isAppInBackground: Bool {
+        #if canImport(UIKit)
+        return UIApplication.shared.applicationState == .background
+        #else
+        return false
+        #endif
+    }
+
+    public var shouldRunAudioKeepAlive: Bool {
+        guard backgroundKeepAliveEnabled && !isDemoMode else { return false }
+        if nightscoutFollowerEnabled && !nightscoutURL.trimmingCharacters(in: .whitespaces).isEmpty {
+            return true
+        }
+        return activeSensor != nil && !isBleManuallyPaused
+    }
 
     public init() {
         self.unit = GlucoseUnit(rawValue: UserDefaults.standard.string(forKey: "gumimi.unit") ?? "") ?? .mmolL
@@ -242,8 +265,8 @@ public final class AppStateViewModel: ObservableObject {
         self.quietWindow = QuietWindowState(untilMs: quietUntil, breakthroughMinutes: quietBt > 0 ? quietBt : 10)
         self.signalRestoredAlertsEnabled = (UserDefaults.standard.object(forKey: "gumimi.sigRestoredAlert") as? Bool) ?? true
         self.localApiEnabled = (UserDefaults.standard.object(forKey: "gumimi.localApi") as? Bool) ?? true
-        self.nightscoutFollowerEnabled = UserDefaults.standard.bool(forKey: "gumimi.nsFollower")
-        self.backgroundKeepAliveEnabled = (UserDefaults.standard.object(forKey: "gumimi.bgKeepAlive") as? Bool) ?? true
+        let initialFollowerEnabled = UserDefaults.standard.bool(forKey: "gumimi.nsFollower")
+        self.nightscoutFollowerEnabled = initialFollowerEnabled
         self.liveActivityEnabled = (UserDefaults.standard.object(forKey: "gumimi.liveActivity") as? Bool) ?? true
 
         self.bundledFoods = FoodCatalog.loadBundledStaples()
@@ -254,18 +277,48 @@ public final class AppStateViewModel: ObservableObject {
         self.isDemoMode = false
         UserDefaults.standard.set(false, forKey: "gumimi.demoMode")
 
+        if let snoozeData = UserDefaults.standard.data(forKey: "gumimi.alarmSnoozesV1"),
+           let savedSnoozes = try? JSONDecoder().decode([String: Int64].self, from: snoozeData) {
+            alarmEvaluator.restoreSnoozes(savedSnoozes, nowMs: nowMs)
+        }
+
+        // Native CoreBluetooth (bluetooth-central) wakes V120 sensors every 60s and allows
+        // iOS Live Activity updates on the Lock Screen; continuous silent audio blocks sessionkitd updates.
+        let savedBgKeepAlive = UserDefaults.standard.object(forKey: "gumimi.bgKeepAlive") as? Bool
+        var resolvedBgKeepAlive = savedBgKeepAlive ?? false
+        if !UserDefaults.standard.bool(forKey: "gumimi.bgKeepAliveMigratedV314") {
+            UserDefaults.standard.set(true, forKey: "gumimi.bgKeepAliveMigratedV314")
+            if !initialFollowerEnabled && existing?.variant.prefersChineseProtocol != true {
+                resolvedBgKeepAlive = false
+                UserDefaults.standard.set(false, forKey: "gumimi.bgKeepAlive")
+            }
+        }
+        self.backgroundKeepAliveEnabled = resolvedBgKeepAlive
+
         wireBleCallbacks()
         wireNotificationActions()
         alarmManager.onDiagnosticLog = { [weak self] msg in
             self?.bleManager.appendExternalLog(msg)
         }
+        liveActivityManager.onDiagnosticLog = { [weak self] msg in
+            self?.bleManager.appendExternalLog(msg)
+        }
+        voiceService.onSpeechFinished = { [weak self] in
+            self?.alarmManager.restoreOrDeactivateAudioSession()
+        }
+        bleManager.onBackgroundBurstWillEnd = { [weak self] in
+            guard let self else { return }
+            if self.isAppInBackground && (!self.shouldRunAudioKeepAlive || !self.alarmManager.isKeepAlivePlaying) {
+                self.localApi.pauseForSuspension()
+            }
+        }
         alarmManager.requestPermissions()
         alarmManager.scheduleSideloadExpiryReminders(signedAtDate: Date(timeIntervalSince1970: Double(sideloadSignedAtMs) / 1000.0))
 
-        if localApiEnabled {
+        if localApiEnabled && (!isAppInBackground || shouldRunAudioKeepAlive) {
             localApi.start()
         }
-        if calendarBridgeEnabled && !calendarBridge.hasCalendarPermission {
+        if calendarBridgeEnabled && !calendarBridge.hasCalendarPermission && !isAppInBackground {
             Task { _ = await calendarBridge.requestAccess() }
         }
 
@@ -280,19 +333,20 @@ public final class AppStateViewModel: ObservableObject {
         isBootstrapped = true
         syncBackgroundKeepAlive()
         refreshTick()
-        uiRefreshTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.refreshTick()
-            }
+        if !isAppInBackground || shouldRunAudioKeepAlive {
+            startUiRefreshTimerIfNeeded()
         }
     }
 
     private func wireNotificationActions() {
         alarmManager.onSnoozeAction = { [weak self] in
-            self?.snoozeActiveAlarms()
+            guard let self else { return }
+            self.snoozeActiveAlarms()
+            self.store.checkpointForBackground()
         }
         alarmManager.onQuickCarbsAction = { [weak self] in
-            self?.addJournalEntry(
+            guard let self else { return }
+            self.addJournalEntry(
                 carbsGrams: 15.0,
                 carbSpeed: .fast,
                 insulinUnits: nil,
@@ -302,6 +356,22 @@ public final class AppStateViewModel: ObservableObject {
                 note: "Быстрые углеводы с экрана блокировки",
                 atDate: Date()
             )
+            if self.liveActivityEnabled, let reading = self.latestReading, let sensor = self.activeSensor {
+                let calc = self.computeLightweightForecast(anchorMs: reading.timestampMs)
+                let fc30 = calc.forecast.first(where: { ($0.timestampMs - reading.timestampMs) >= 29 * 60_000 })
+                await self.liveActivityManager.updateOrStartAsync(
+                    reading: reading,
+                    forecast30: fc30,
+                    treatment: calc.treatment,
+                    unit: self.unit,
+                    lowMgdl: self.alarmSettings.lowMgdl,
+                    highMgdl: self.alarmSettings.highMgdl,
+                    sensorName: sensor.displayName,
+                    recentReadings: calc.recent,
+                    allowStartInForeground: false
+                )
+            }
+            self.store.checkpointForBackground()
         }
     }
 
@@ -340,9 +410,12 @@ public final class AppStateViewModel: ObservableObject {
         stopDemoTimer()
         followerTimer?.invalidate()
         followerTimer = nil
+        backfillSettleTimer?.invalidate()
+        backfillSettleTimer = nil
         nightscoutFollowerEnabled = false
         isDemoMode = false
         store.purgeAllDemoData()
+        bleManager.disconnect()
         latestReading = nil
         chartReadings = []
         let identity = SibionicsQrDecoder.buildIdentity(
@@ -351,9 +424,20 @@ public final class AppStateViewModel: ObservableObject {
             variant: variant
         )
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        // Always assign a distinct sensorId across BOTH sensors and historical readings
+        // (even after unbind with preserved history) so previous needles' readings & snapshots are never overwritten.
+        var resolvedSensorId = identity.sensorId
+        let existingIds = store.allKnownSensorIds()
+        if existingIds.contains(resolvedSensorId) {
+            resolvedSensorId = "\(identity.sensorId)#\(nowMs / 1000)"
+        }
+        store.deleteSnapshot(sensorId: resolvedSensorId, epoch: 0)
+        alarmEvaluator.resetTransientState()
+        activeLowStartedMs = nil
+
         let cleanMac = SibionicsProtocol.normalizeMacAddress(macAddress) ?? ""
         let sensor = SensorRecord(
-            sensorId: identity.sensorId,
+            sensorId: resolvedSensorId,
             variant: variant,
             displayName: identity.displayName,
             bleName: identity.bleName,
@@ -372,6 +456,7 @@ public final class AppStateViewModel: ObservableObject {
         )
         store.upsertSensor(sensor, deactivateOthers: true)
         activateLoadedSensor(sensor)
+        statusBannerMessage = "Запущен новый сенсор (\(identity.sensitivitySourceRu)). История прошлых игл сохранена."
     }
 
     public func updateSensorMacAddress(_ mac: String) {
@@ -380,7 +465,10 @@ public final class AppStateViewModel: ObservableObject {
         activeSensor = s
         store.upsertSensor(s)
         if !isDemoMode {
-            bleManager.connect(to: s, cursorIndex: s.lastIndex + 1)
+            let nextCursor = lastProcessedEpochIndex >= 0
+                ? (lastProcessedEpochIndex + 1)
+                : (s.lastIndex > 0 ? s.lastIndex + 1 : 0)
+            bleManager.connect(to: s, cursorIndex: nextCursor)
         }
     }
 
@@ -418,7 +506,8 @@ public final class AppStateViewModel: ObservableObject {
     public func reconnectActiveSensorBluetooth() {
         guard let s = activeSensor else { return }
         isBleManuallyPaused = false
-        bleManager.connect(to: s, cursorIndex: s.lastIndex == 0 ? 0 : s.lastIndex + 1)
+        let nextCursor = lastProcessedEpochIndex >= 0 ? (lastProcessedEpochIndex + 1) : (s.lastIndex > 0 ? s.lastIndex + 1 : 0)
+        bleManager.connect(to: s, cursorIndex: nextCursor)
         syncBackgroundKeepAlive()
         statusBannerMessage = "Подключение к \(s.displayName) возобновлено."
     }
@@ -458,24 +547,37 @@ public final class AppStateViewModel: ObservableObject {
         isBleManuallyPaused = false
         activeSensor = sensor
         activeCalibrationAnchors.removeAll()
-        algorithmBridge.configure(variant: sensor.variant, sensitivity: sensor.sensitivity)
+        // Always force-reset C99 engine before restoring this specific sensor's snapshot
+        // so switching to a new needle with identical sensitivity never inherits stale filter state.
+        algorithmBridge.configure(variant: sensor.variant, sensitivity: sensor.sensitivity, forceReset: true)
         algorithmBridge.calibrationOffsetMmol = sensor.calibrationOffsetMmol
         adaptiveFilter.reset()
+        lastProcessedEpochIndex = store.maxMinuteIndex(sensorId: sensor.sensorId, sessionEpoch: sensor.sessionEpoch) ?? -1
         if let snap = store.loadSnapshot(sensorId: sensor.sensorId, epoch: sensor.sessionEpoch) {
             algorithmBridge.restoreData(snap)
         }
+        if let ownLatest = store.fetchLatestReading(sensorId: sensor.sensorId) {
+            latestReading = ownLatest
+            signalRestoredState.seed(sensorId: sensor.sensorId, lastReadingMs: ownLatest.timestampMs)
+        } else {
+            latestReading = nil
+            signalRestoredState.seed(sensorId: sensor.sensorId, lastReadingMs: 0)
+        }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let hasCalibrations = store.fetchJournalEntries(
-            fromMs: max(0, sensor.epochStartedMs - 86_400_000),
+            fromMs: max(0, sensor.epochStartedMs),
             toMs: nowMs + 3_600_000
         ).contains { $0.isCalibration && ($0.fingerstickMgdl ?? 0) > 18.0 }
         if hasCalibrations {
             rebuildActiveEpochHistory()
-        } else {
+        } else if !isAppInBackground {
             reloadChartWindow()
         }
         if !isDemoMode {
-            bleManager.connect(to: sensor, cursorIndex: sensor.lastIndex == 0 ? 0 : sensor.lastIndex + 1)
+            let nextCursor = lastProcessedEpochIndex >= 0
+                ? (lastProcessedEpochIndex + 1)
+                : (sensor.lastIndex > 0 ? sensor.lastIndex + 1 : 0)
+            bleManager.connect(to: sensor, cursorIndex: nextCursor)
         }
         syncBackgroundKeepAlive()
     }
@@ -483,7 +585,7 @@ public final class AppStateViewModel: ObservableObject {
     // MARK: - BLE Sample Processing & 4+ Week Reset Epoch Transition
 
     private func ingestBleSamples(_ samples: [BlePacketSample]) {
-        if backgroundKeepAliveEnabled && !isBleManuallyPaused {
+        if shouldRunAudioKeepAlive {
             alarmManager.ensureKeepAliveRunning()
         }
         guard var sensor = activeSensor, !samples.isEmpty else { return }
@@ -495,7 +597,7 @@ public final class AppStateViewModel: ObservableObject {
         if let restartedStart = SibionicsSessionPolicy.restartedSessionStartMs(
             samples: sessionSamples,
             knownStartMs: sensor.epochStartedMs,
-            knownCursor: sensor.lastIndex + 1,
+            knownCursor: max(lastProcessedEpochIndex, sensor.lastIndex) + 1,
             lastSeenMs: latestReading?.timestampMs ?? sensor.epochStartedMs,
             isRehydrating: false,
             nowMs: nowMs
@@ -503,25 +605,35 @@ public final class AppStateViewModel: ObservableObject {
             sensor.sessionEpoch += 1
             sensor.epochStartedMs = restartedStart
             sensor.lastIndex = 0
+            sensor.calibrationOffsetMmol = 0.0
+            lastProcessedEpochIndex = -1
             activeSensor = sensor
             activeCalibrationAnchors.removeAll()
+            alarmEvaluator.resetTransientState()
+            store.deleteSnapshot(sensorId: sensor.sensorId, epoch: sensor.sessionEpoch)
+            algorithmBridge.calibrationOffsetMmol = 0.0
             algorithmBridge.resetForNewEpoch()
             adaptiveFilter.reset()
             store.upsertSensor(sensor)
         }
 
-        let sorted = samples.sorted { $0.index < $1.index }
-        let freshSamples = sensor.lastIndex > 0
-            ? sorted.filter { $0.index > sensor.lastIndex }
-            : sorted
+        let sorted = samples
+            .filter { $0.rawMmol.isFinite && $0.rawMmol > 0.1 }
+            .sorted { $0.index < $1.index }
+        let minProcessed = max(lastProcessedEpochIndex, sensor.lastIndex > 0 ? sensor.lastIndex : -1)
+        let freshSamples = sorted.filter { $0.index > minProcessed }
         guard !freshSamples.isEmpty else {
             return
         }
-        if let firstTimed = freshSamples.first(where: { $0.index >= 0 && $0.eventTimeMs >= 946_684_800_000 }) {
+        if sensor.sessionEpoch == 0 && lastProcessedEpochIndex < 0,
+           let firstTimed = freshSamples.first(where: { $0.index >= 0 && $0.eventTimeMs >= 946_684_800_000 }) {
             let impliedStart = SibionicsSessionPolicy.impliedStartMs(index: firstTimed.index, eventMs: firstTimed.eventTimeMs)
-            if impliedStart >= 946_684_800_000 && impliedStart <= nowMs + 300_000 && impliedStart < sensor.epochStartedMs - 60_000 {
+            let earliestAllowedMs = nowMs - 30 * 86_400_000
+            if impliedStart >= max(946_684_800_000, earliestAllowedMs)
+                && impliedStart <= nowMs + 300_000
+                && impliedStart < sensor.epochStartedMs - 60_000 {
                 sensor.epochStartedMs = impliedStart
-                if sensor.sessionEpoch == 0 || impliedStart < sensor.firstStartedMs {
+                if impliedStart < sensor.firstStartedMs {
                     sensor.firstStartedMs = impliedStart
                 }
             }
@@ -530,7 +642,8 @@ public final class AppStateViewModel: ObservableObject {
         let calAnchors = activeCalibrationAnchors
         var processed: [GlucoseReading] = []
         var prevReading = latestReading
-        let hadOutOfOrderBackfill = freshSamples.first.map { $0.index <= sensor.lastIndex } ?? false
+        let hadOutOfOrderBackfill = lastProcessedEpochIndex >= 0
+            && (freshSamples.first.map { $0.index <= lastProcessedEpochIndex } ?? false)
         let hasLiveSample = freshSamples.contains(where: \.isLive)
 
         for sample in freshSamples {
@@ -610,6 +723,7 @@ public final class AppStateViewModel: ObservableObject {
                 prevReading = rec
             }
             processed.append(rec)
+            lastProcessedEpochIndex = max(lastProcessedEpochIndex, sample.index)
             sensor.lastIndex = max(sensor.lastIndex, sample.index)
         }
 
@@ -623,13 +737,15 @@ public final class AppStateViewModel: ObservableObject {
         } else if !hasLiveSample {
             store.upsertSensor(sensor)
             activeSensor = sensor
+            if let newest = processed.last {
+                latestReading = newest
+            }
             if (nowMs - lastBackfillUiRefreshMs) >= 2_000 {
                 lastBackfillUiRefreshMs = nowMs
                 if let snap = algorithmBridge.snapshotData() {
                     store.saveSnapshot(snap, sensorId: sensor.sensorId, epoch: sensor.sessionEpoch)
                 }
-                if let newest = processed.last {
-                    latestReading = newest
+                if let newest = processed.last, !isAppInBackground {
                     reloadChartWindow(endDate: Date(timeIntervalSince1970: Double(newest.timestampMs) / 1000.0))
                 }
                 evaluateResetStatus()
@@ -641,7 +757,11 @@ public final class AppStateViewModel: ObservableObject {
                     if let snap = self.algorithmBridge.snapshotData() {
                         self.store.saveSnapshot(snap, sensorId: currentSensor.sensorId, epoch: currentSensor.sessionEpoch)
                     }
-                    self.reloadChartWindow()
+                    if !self.isAppInBackground {
+                        self.reloadChartWindow()
+                    } else if let latest = self.latestReading {
+                        self.updateBackgroundLightweightOutputs(reading: latest, sensor: currentSensor, urgentReload: false)
+                    }
                     self.evaluateResetStatus()
                 }
             }
@@ -654,7 +774,7 @@ public final class AppStateViewModel: ObservableObject {
             store.upsertSensor(sensor)
             activeSensor = sensor
         }
-        bleManager.updateCursor(sensor.lastIndex + 1)
+        bleManager.updateCursor(max(lastProcessedEpochIndex, sensor.lastIndex) + 1)
 
         if hasLiveSample, let newest = processed.last {
             let refreshed = latestReading?.id == newest.id ? (latestReading ?? newest) : newest
@@ -667,11 +787,13 @@ public final class AppStateViewModel: ObservableObject {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let epochRows = store.fetchEpochReadings(sensorId: sensor.sensorId, sessionEpoch: sensor.sessionEpoch)
         guard !epochRows.isEmpty else {
-            reloadChartWindow()
+            if !isAppInBackground { reloadChartWindow() }
             return
         }
+        // Only apply calibrations logged at or after this epoch/needle started so previous-needle
+        // fingersticks never contaminate a newly inserted needle.
         let calEntries = store.fetchJournalEntries(
-            fromMs: max(0, (epochRows.first?.timestampMs ?? sensor.epochStartedMs) - 86_400_000),
+            fromMs: max(0, sensor.epochStartedMs),
             toMs: nowMs + 3_600_000
         )
         let rebuilt = SibionicsSampleRebuilder.rebuildEpoch(
@@ -727,18 +849,23 @@ public final class AppStateViewModel: ObservableObject {
         s.sessionEpoch += 1
         s.epochStartedMs = nowMs
         s.lastIndex = 0
+        s.calibrationOffsetMmol = 0.0
         s.postponedUntilMs = 0
         s.lastReminderMs = 0
+        lastProcessedEpochIndex = -1
         activeSensor = s
         activeCalibrationAnchors.removeAll()
+        alarmEvaluator.resetTransientState()
+        store.deleteSnapshot(sensorId: s.sensorId, epoch: s.sessionEpoch)
+        algorithmBridge.calibrationOffsetMmol = 0.0
         algorithmBridge.resetForNewEpoch()
         adaptiveFilter.reset()
         store.upsertSensor(s)
         if !isDemoMode {
-            bleManager.updateCursor(1)
+            bleManager.updateCursor(0)
         }
         resetReminderDecision = nil
-        if explicitReset {
+        if explicitReset && !isAppInBackground {
             reloadChartWindow()
         }
     }
@@ -964,7 +1091,9 @@ public final class AppStateViewModel: ObservableObject {
     public func reloadChartWindow(endDate: Date? = nil) {
         let liveAnchorMs = endDate.map { Int64($0.timeIntervalSince1970 * 1000) }
             ?? max(Int64(Date().timeIntervalSince1970 * 1000), latestReading?.timestampMs ?? 0)
-        if let tail = store.fetchReadings(fromMs: liveAnchorMs - 4 * 3_600_000, toMs: liveAnchorMs + 60_000).last {
+        if let active = activeSensor {
+            latestReading = store.fetchLatestReading(sensorId: active.sensorId)
+        } else if let tail = store.fetchReadings(fromMs: liveAnchorMs - 4 * 3_600_000, toMs: liveAnchorMs + 60_000).last {
             latestReading = tail
         }
         let viewEndMs = liveAnchorMs + Int64(chartPanOffsetHours * 3_600_000)
@@ -1128,12 +1257,35 @@ public final class AppStateViewModel: ObservableObject {
             signalRestoredState.onNewReading(sensorId: sensor.sensorId, readingTimestampMs: reading.timestampMs, signalLossMinutes: alarmSettings.signalLossMinutes)
 
         latestReading = reading
-        reloadChartWindow(endDate: Date(timeIntervalSince1970: Double(reading.timestampMs) / 1000.0))
-
-        retrainPersonalForecastIfNeeded(force: false)
-        maybeRecordForecastSnapshot(reading: reading)
-
+        let inBg = isAppInBackground
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+        let recentForCalc: [GlucoseReading]
+        let fcPointsForAlert: [GlucoseForecastPoint]
+        let treatmentForCalc: ActiveTreatmentSummary
+        let hintForCalc: StateDoseHint?
+
+        if inBg {
+            // Lightweight background path: avoid rebuilding 380-point SwiftUI chart arrays & ML series
+            // so iOS background wakes finish in milliseconds and never hit watchdog limits.
+            let calc = computeLightweightForecast(anchorMs: reading.timestampMs)
+            recentForCalc = calc.recent
+            fcPointsForAlert = calc.forecast
+            treatmentForCalc = calc.treatment
+            hintForCalc = calc.hint
+        } else {
+            reloadChartWindow(endDate: Date(timeIntervalSince1970: Double(reading.timestampMs) / 1000.0))
+            recentForCalc = chartReadings.filter { $0.timestampMs >= reading.timestampMs - 2 * 3_600_000 }
+            fcPointsForAlert = forecastPoints
+            treatmentForCalc = activeTreatment
+            hintForCalc = currentDoseHint
+        }
+
+        if !inBg {
+            retrainPersonalForecastIfNeeded(force: false)
+        }
+        maybeRecordForecastSnapshot(reading: reading, forecast: fcPointsForAlert)
+
         let quietActive = quietWindow.isActive(nowMs: nowMs)
         alarmManager.rescheduleSignalLossDeadManSwitch(
             enabled: alarmSettings.signalLossEnabled && !isDemoMode && !nightscoutFollowerEnabled,
@@ -1149,36 +1301,8 @@ public final class AppStateViewModel: ObservableObject {
             )
         }
 
-        if !nightscoutURL.isEmpty && !isDemoMode && !nightscoutFollowerEnabled {
-            let url = nightscoutURL
-            let sec = nightscoutSecret
-            Task { await nightscout.uploadReading(reading, baseURL: url, apiSecret: sec) }
-        }
-
-        let fc30 = forecastPoints.first(where: { ($0.timestampMs - reading.timestampMs) >= 29 * 60_000 })
-        if calendarBridgeEnabled {
-            calendarBridge.publishReading(
-                reading,
-                forecast30: fc30,
-                treatment: activeTreatment,
-                hint: currentDoseHint,
-                unit: unit,
-                sensor: sensor
-            )
-        }
-
-        if voiceEnabled && !quietActive {
-            voiceService.speakReadingIfDue(
-                reading,
-                forecast30: fc30,
-                unit: unit,
-                enabled: voiceEnabled,
-                intervalMinutes: voiceIntervalMinutes,
-                onlyOutOfRange: voiceOnlyOutOfRange,
-                lowMgdl: alarmSettings.lowMgdl,
-                highMgdl: alarmSettings.highMgdl
-            )
-        }
+        let fc30 = fcPointsForAlert.first(where: { ($0.timestampMs - reading.timestampMs) >= 29 * 60_000 })
+        var firedAlarm: TriggeredAlarm?
 
         evaluateResetStatus()
 
@@ -1192,16 +1316,17 @@ public final class AppStateViewModel: ObservableObject {
             let isfMgdl = unit.fromDisplay(isfDisplayPerUnit)
             let fired = alarmEvaluator.evaluate(
                 reading: reading,
-                forecast: forecastPoints,
+                forecast: fcPointsForAlert,
                 settings: alarmSettings,
                 unit: unit,
                 nowMs: nowMs,
-                cobGrams: activeTreatment.cobGrams,
-                iobUnits: activeTreatment.iobUnits,
+                cobGrams: treatmentForCalc.cobGrams,
+                iobUnits: treatmentForCalc.iobUnits,
                 carbRatioGramsPerUnit: carbRatioGramsPerUnit,
                 isfMgdlPerUnit: isfMgdl
             )
             if let first = fired.first {
+                firedAlarm = first
                 activeAlarmBanner = first
                 let playAudio = quietWindow.shouldPlaySound(
                     kind: first.kind,
@@ -1218,11 +1343,172 @@ public final class AppStateViewModel: ObservableObject {
                 }
             }
         }
+
+        if calendarBridgeEnabled {
+            calendarBridge.publishReading(
+                reading,
+                forecast30: fc30,
+                treatment: treatmentForCalc,
+                hint: hintForCalc,
+                unit: unit,
+                sensor: sensor,
+                force: firedAlarm != nil
+            )
+        }
+
+        if voiceEnabled && !quietActive {
+            voiceService.speakReadingIfDue(
+                reading,
+                forecast30: fc30,
+                unit: unit,
+                enabled: voiceEnabled,
+                intervalMinutes: voiceIntervalMinutes,
+                onlyOutOfRange: voiceOnlyOutOfRange,
+                lowMgdl: alarmSettings.lowMgdl,
+                highMgdl: alarmSettings.highMgdl
+            )
+        }
+
+        if inBg {
+            updateBackgroundLightweightOutputs(
+                reading: reading,
+                sensor: sensor,
+                precomputed: (recentForCalc, fcPointsForAlert, treatmentForCalc, hintForCalc),
+                urgentReload: firedAlarm != nil
+            )
+        } else if !nightscoutURL.isEmpty && !isDemoMode && !nightscoutFollowerEnabled {
+            let url = nightscoutURL
+            let sec = nightscoutSecret
+            Task { await nightscout.uploadReading(reading, baseURL: url, apiSecret: sec) }
+        }
     }
 
-    private func maybeRecordForecastSnapshot(reading: GlucoseReading) {
+    private func computeLightweightForecast(anchorMs: Int64) -> (
+        recent: [GlucoseReading],
+        forecast: [GlucoseForecastPoint],
+        treatment: ActiveTreatmentSummary,
+        hint: StateDoseHint?
+    ) {
+        let rawRecent = store.fetchReadings(fromMs: anchorMs - 2 * 3_600_000, toMs: anchorMs + 60_000)
+        let recent = activeSensor.map { s in rawRecent.filter { $0.sensorId == s.sensorId } } ?? rawRecent
+        let recentJournal = store.fetchJournalEntries(fromMs: anchorMs - 6 * 3_600_000, toMs: anchorMs + 60_000)
+        let isfMgdl = unit.fromDisplay(isfDisplayPerUnit)
+        let treatment = GlucoseForecastEngine.activeSummary(atMs: anchorMs, journal: recentJournal)
+        let fc = GlucoseForecastEngine.simulate(
+            readings: recent,
+            journal: recentJournal,
+            nowMs: anchorMs,
+            horizonMinutes: 60,
+            stepMinutes: 5,
+            targetLowMgdl: alarmSettings.lowMgdl,
+            targetHighMgdl: alarmSettings.highMgdl,
+            isfMgdlPerUnit: isfMgdl,
+            carbRatioGramsPerUnit: carbRatioGramsPerUnit,
+            ignoreStaleGate: isDemoMode
+        )
+        let hint = StateDoseHintCalculator.evaluate(
+            history: recent,
+            targetHighMgdl: alarmSettings.highMgdl,
+            doseTargetMgdl: doseTargetMgdl,
+            iobUnits: treatment.iobUnits,
+            isfMgdlPerUnit: isfMgdl,
+            carbRatioGramsPerUnit: carbRatioGramsPerUnit,
+            horizonMinutes: StateDoseHintCalculator.horizonMinutesDefault,
+            correctInRange: correctInRangeHints,
+            nowMs: anchorMs,
+            maxReadingAgeMs: isDemoMode ? 24 * 3_600_000 : 15 * 60_000
+        )
+        return (recent, fc, treatment, hint)
+    }
+
+    private func shouldReloadWidgetsNow(reading: GlucoseReading?, urgent: Bool, minIntervalMs: Int64) -> Bool {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        if urgent { return true }
+        if lastWidgetReloadMs == 0 || (nowMs - lastWidgetReloadMs) >= minIntervalMs {
+            return true
+        }
+        if let r = reading, lastWidgetGlucoseMgdl.isFinite, abs(r.glucoseMgdl - lastWidgetGlucoseMgdl) >= 27.0 {
+            return true
+        }
+        return false
+    }
+
+    private func markWidgetReloaded(reading: GlucoseReading?) {
+        lastWidgetReloadMs = Int64(Date().timeIntervalSince1970 * 1000)
+        if let r = reading {
+            lastWidgetGlucoseMgdl = r.glucoseMgdl
+        }
+    }
+
+    private func updateBackgroundLightweightOutputs(
+        reading: GlucoseReading,
+        sensor: SensorRecord,
+        precomputed: (recent: [GlucoseReading], forecast: [GlucoseForecastPoint], treatment: ActiveTreatmentSummary, hint: StateDoseHint?)? = nil,
+        urgentReload: Bool
+    ) {
+        let calc = precomputed ?? computeLightweightForecast(anchorMs: reading.timestampMs)
+        let fc30 = calc.forecast.first(where: { ($0.timestampMs - reading.timestampMs) >= 29 * 60_000 })
+
+        let reloadWidgets = localApiEnabled && shouldReloadWidgetsNow(reading: reading, urgent: urgentReload, minIntervalMs: 15 * 60_000)
+        if localApiEnabled {
+            localApi.updatePayload(
+                reading: reading,
+                forecast30: fc30,
+                treatment: calc.treatment,
+                hint: calc.hint,
+                unit: unit,
+                lowMgdl: alarmSettings.lowMgdl,
+                highMgdl: alarmSettings.highMgdl,
+                sensorName: sensor.displayName,
+                recentReadings: Array(calc.recent.suffix(24))
+            )
+            if reloadWidgets {
+                localApi.ensureListening()
+                markWidgetReloaded(reading: reading)
+                #if canImport(WidgetKit)
+                WidgetCenter.shared.reloadAllTimelines()
+                #endif
+            }
+        }
+
+        let shouldUploadNs = !nightscoutURL.isEmpty && !isDemoMode && !nightscoutFollowerEnabled
+        let nsUrl = nightscoutURL
+        let nsSec = nightscoutSecret
+        let doLiveActivity = liveActivityEnabled
+        let currentUnit = unit
+        let lowMgdl = alarmSettings.lowMgdl
+        let highMgdl = alarmSettings.highMgdl
+
+        bleManager.holdBackgroundExecutionBurst(duration: reloadWidgets ? 6.0 : 5.0)
+        backgroundWorkTask?.cancel()
+        backgroundWorkTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if doLiveActivity {
+                await self.liveActivityManager.updateOrStartAsync(
+                    reading: reading,
+                    forecast30: fc30,
+                    treatment: calc.treatment,
+                    unit: currentUnit,
+                    lowMgdl: lowMgdl,
+                    highMgdl: highMgdl,
+                    sensorName: sensor.displayName,
+                    recentReadings: calc.recent,
+                    allowStartInForeground: false
+                )
+            }
+            if shouldUploadNs {
+                await self.nightscout.uploadReading(reading, baseURL: nsUrl, apiSecret: nsSec, timeoutInterval: 4.5)
+            }
+            // Give WidgetKit extension ~3s to fetch 127.0.0.1:17580/sgv.json only on throttled widget reloads,
+            // otherwise release the background task promptly so iOS suspends cleanly.
+            self.bleManager.finishBackgroundExecutionBurstSoon(delaySeconds: reloadWidgets ? 3.5 : 0.5)
+        }
+    }
+
+    private func maybeRecordForecastSnapshot(reading: GlucoseReading, forecast: [GlucoseForecastPoint]? = nil) {
+        let activeFc = forecast ?? forecastPoints
         guard (reading.timestampMs - lastForecastSnapshotMs) >= 5 * 60_000 else { return }
-        guard forecastPoints.count > 2 else { return }
+        guard activeFc.count > 2 else { return }
         lastForecastSnapshotMs = reading.timestampMs
 
         func pick(_ pts: [GlucoseForecastPoint], mins: Int) -> Double? {
@@ -1232,9 +1518,9 @@ public final class AppStateViewModel: ObservableObject {
             originTimestampMs: reading.timestampMs,
             sensorId: reading.sensorId,
             originMgdl: reading.glucoseMgdl,
-            std15Mgdl: pick(forecastPoints, mins: 15),
-            std30Mgdl: pick(forecastPoints, mins: 30),
-            std60Mgdl: pick(forecastPoints, mins: 60),
+            std15Mgdl: pick(activeFc, mins: 15),
+            std30Mgdl: pick(activeFc, mins: 30),
+            std60Mgdl: pick(activeFc, mins: 60),
             ml15Mgdl: pick(personalMlForecastPoints, mins: 15),
             ml30Mgdl: pick(personalMlForecastPoints, mins: 30),
             ml60Mgdl: pick(personalMlForecastPoints, mins: 60)
@@ -1244,7 +1530,8 @@ public final class AppStateViewModel: ObservableObject {
 
     private func recomputeForecastAndTreatment(nowMs: Int64) {
         let recentCutoff = nowMs - 2 * 3_600_000
-        let recent = chartReadings.filter { $0.timestampMs >= recentCutoff }
+        let rawRecent = chartReadings.filter { $0.timestampMs >= recentCutoff }
+        let recent = activeSensor.map { s in rawRecent.filter { $0.sensorId == s.sensorId } } ?? rawRecent
         let isfMgdl = unit.fromDisplay(isfDisplayPerUnit)
         activeTreatment = GlucoseForecastEngine.activeSummary(atMs: nowMs, journal: chartJournal)
         forecastPoints = GlucoseForecastEngine.simulate(
@@ -1282,7 +1569,9 @@ public final class AppStateViewModel: ObservableObject {
         }
 
         if localApiEnabled {
-            localApi.ensureListening()
+            if !isAppInBackground || shouldRunAudioKeepAlive {
+                localApi.ensureListening()
+            }
             let fc30 = latestReading.flatMap { latest in
                 forecastPoints.first(where: { ($0.timestampMs - latest.timestampMs) >= 29 * 60_000 })
             }
@@ -1297,13 +1586,16 @@ public final class AppStateViewModel: ObservableObject {
                 sensorName: activeSensor?.displayName ?? "GumimiCGM",
                 recentReadings: Array(recent.suffix(24))
             )
-            #if canImport(WidgetKit)
-            WidgetCenter.shared.reloadAllTimelines()
-            #endif
+            if shouldReloadWidgetsNow(reading: latestReading, urgent: false, minIntervalMs: isAppInBackground ? 15 * 60_000 : 3 * 60_000) {
+                markWidgetReloaded(reading: latestReading)
+                #if canImport(WidgetKit)
+                WidgetCenter.shared.reloadAllTimelines()
+                #endif
+            }
         }
 
         if liveActivityEnabled {
-            syncLiveActivity(allowStartInForeground: true)
+            syncLiveActivity(allowStartInForeground: !isAppInBackground)
         }
     }
 
@@ -1349,6 +1641,9 @@ public final class AppStateViewModel: ObservableObject {
     public func snoozeActiveAlarms() {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         alarmEvaluator.snoozeAll(minutes: alarmSettings.snoozeMinutes, nowMs: nowMs)
+        if let encoded = try? JSONEncoder().encode(alarmEvaluator.exportSnoozes(nowMs: nowMs)) {
+            UserDefaults.standard.set(encoded, forKey: "gumimi.alarmSnoozesV1")
+        }
         alarmManager.stopAudio()
         activeAlarmBanner = nil
         snoozeRemainingSeconds = alarmSettings.snoozeMinutes * 60
@@ -1359,8 +1654,26 @@ public final class AppStateViewModel: ObservableObject {
     }
 
     private func syncBackgroundKeepAlive() {
-        let shouldRun = backgroundKeepAliveEnabled && !isDemoMode && !nightscoutFollowerEnabled && activeSensor != nil && !isBleManuallyPaused
-        alarmManager.setBackgroundKeepAlive(enabled: shouldRun)
+        alarmManager.setBackgroundKeepAlive(enabled: shouldRunAudioKeepAlive)
+        if shouldRunAudioKeepAlive {
+            startUiRefreshTimerIfNeeded()
+        } else if isAppInBackground {
+            stopUiRefreshTimer()
+        }
+    }
+
+    private func startUiRefreshTimerIfNeeded() {
+        guard uiRefreshTimer == nil else { return }
+        uiRefreshTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshTick()
+            }
+        }
+    }
+
+    private func stopUiRefreshTimer() {
+        uiRefreshTimer?.invalidate()
+        uiRefreshTimer = nil
     }
 
     private func syncLiveActivity(allowStartInForeground: Bool) {
@@ -1385,16 +1698,22 @@ public final class AppStateViewModel: ObservableObject {
     }
 
     public func handleAppDidEnterBackground() {
-        alarmManager.ensureKeepAliveRunning()
-        bleManager.appendExternalLog("Scene -> background (keepAlivePlaying=\(alarmManager.isKeepAlivePlaying))")
+        if shouldRunAudioKeepAlive {
+            alarmManager.ensureKeepAliveRunning()
+        }
+        bleManager.appendExternalLog(
+            "Scene -> background (audioKeepAlive=\(shouldRunAudioKeepAlive), playing=\(alarmManager.isKeepAlivePlaying))"
+        )
         store.checkpointForBackground()
-        if !backgroundKeepAliveEnabled || !alarmManager.isKeepAlivePlaying {
+        if !shouldRunAudioKeepAlive || !alarmManager.isKeepAlivePlaying {
+            stopUiRefreshTimer()
             localApi.pauseForSuspension()
         }
     }
 
     public func handleAppDidBecomeActive() {
         bleManager.appendExternalLog("Scene -> active")
+        startUiRefreshTimerIfNeeded()
         if localApiEnabled { localApi.ensureListening() }
         reloadChartWindow()
         refreshTick()
@@ -1402,6 +1721,12 @@ public final class AppStateViewModel: ObservableObject {
             bleManager.ensureHealthyConnection()
         }
         syncBackgroundKeepAlive()
+        if localApiEnabled && shouldReloadWidgetsNow(reading: latestReading, urgent: false, minIntervalMs: 60_000) {
+            markWidgetReloaded(reading: latestReading)
+            #if canImport(WidgetKit)
+            WidgetCenter.shared.reloadAllTimelines()
+            #endif
+        }
         if liveActivityEnabled {
             syncLiveActivity(allowStartInForeground: true)
         }
@@ -1409,14 +1734,22 @@ public final class AppStateViewModel: ObservableObject {
 
     private func refreshTick() {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        snoozeRemainingSeconds = alarmEvaluator.activeSnoozeRemainingSeconds(nowMs: nowMs)
-        quietRemainingMinutes = quietWindow.remainingMinutes(nowMs: nowMs)
-        if localApiEnabled { localApi.ensureListening() }
+        let nextSnooze = alarmEvaluator.activeSnoozeRemainingSeconds(nowMs: nowMs)
+        if snoozeRemainingSeconds != nextSnooze {
+            snoozeRemainingSeconds = nextSnooze
+        }
+        let nextQuiet = quietWindow.remainingMinutes(nowMs: nowMs)
+        if quietRemainingMinutes != nextQuiet {
+            quietRemainingMinutes = nextQuiet
+        }
+        if localApiEnabled && (!isAppInBackground || shouldRunAudioKeepAlive) {
+            localApi.ensureListening()
+        }
         if !isDemoMode && !nightscoutFollowerEnabled && activeSensor != nil && !isBleManuallyPaused {
             bleManager.ensureHealthyConnection()
-            if backgroundKeepAliveEnabled {
-                alarmManager.ensureKeepAliveRunning()
-            }
+        }
+        if shouldRunAudioKeepAlive {
+            alarmManager.ensureKeepAliveRunning()
         }
     }
 }

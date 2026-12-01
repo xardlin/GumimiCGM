@@ -522,6 +522,85 @@ public final class SQLiteStore {
         return out
     }
 
+    public func allKnownSensorIds() -> Set<String> {
+        queue.sync {
+            guard let db else { return [] }
+            let sql = "SELECT sensor_id FROM sensors UNION SELECT DISTINCT sensor_id FROM readings;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            var ids = Set<String>()
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let s = colText(stmt, 0)
+                if !s.isEmpty { ids.insert(s) }
+            }
+            return ids
+        }
+    }
+
+    public func fetchLatestReading(sensorId: String, sessionEpoch: Int? = nil) -> GlucoseReading? {
+        queue.sync {
+            guard let db else { return nil }
+            let sql: String
+            if sessionEpoch != nil {
+                sql = """
+                SELECT sensor_id, session_epoch, minute_index, timestamp_ms, glucose_mgdl, raw_mgdl, temp_c, impedance, lower_mgdl, upper_mgdl, trend, rate_mgdl_min, is_backfill
+                FROM readings
+                WHERE sensor_id = ? AND session_epoch = ?
+                ORDER BY timestamp_ms DESC, minute_index DESC
+                LIMIT 1;
+                """
+            } else {
+                sql = """
+                SELECT sensor_id, session_epoch, minute_index, timestamp_ms, glucose_mgdl, raw_mgdl, temp_c, impedance, lower_mgdl, upper_mgdl, trend, rate_mgdl_min, is_backfill
+                FROM readings
+                WHERE sensor_id = ?
+                ORDER BY timestamp_ms DESC, minute_index DESC
+                LIMIT 1;
+                """
+            }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, 1, sensorId)
+            if let ep = sessionEpoch {
+                sqlite3_bind_int(stmt, 2, Int32(ep))
+            }
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+            return decodeReadingRow(stmt)
+        }
+    }
+
+    public func maxMinuteIndex(sensorId: String, sessionEpoch: Int) -> Int? {
+        queue.sync {
+            guard let db else { return nil }
+            let sql = "SELECT MAX(minute_index) FROM readings WHERE sensor_id = ? AND session_epoch = ?;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, 1, sensorId)
+            sqlite3_bind_int(stmt, 2, Int32(sessionEpoch))
+            guard sqlite3_step(stmt) == SQLITE_ROW,
+                  sqlite3_column_type(stmt, 0) != SQLITE_NULL else {
+                return nil
+            }
+            return Int(sqlite3_column_int(stmt, 0))
+        }
+    }
+
+    public func deleteSnapshot(sensorId: String, epoch: Int) {
+        queue.sync {
+            guard let db else { return }
+            let sql = "DELETE FROM algorithm_snapshots WHERE sensor_id = ? AND session_epoch = ?;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, 1, sensorId)
+            sqlite3_bind_int(stmt, 2, Int32(epoch))
+            sqlite3_step(stmt)
+        }
+    }
+
     // MARK: - Snapshots
 
     public func saveSnapshot(_ data: Data, sensorId: String, epoch: Int) {
